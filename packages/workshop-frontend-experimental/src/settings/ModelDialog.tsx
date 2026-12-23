@@ -39,12 +39,14 @@ const KEY_PLACEHOLDER: Record<AiModelProvider, string> = {
   openai: 'sk-…',
   google: 'AIza…',
   cloudflare: 'API token',
+  xai: 'xai-…',
   ollama: 'Optional',
   'cloudflare-auto-router': '',
 }
 
 const KEY_HINT: Partial<Record<AiModelProvider, string>> = {
   cloudflare: 'A Cloudflare API token that can use Workers AI.',
+  xai: 'Your xAI API key (console.x.ai). For SuperGrok device sign-in, use the classic settings modal.',
   ollama: 'Only if your Ollama server asks for one.',
 }
 

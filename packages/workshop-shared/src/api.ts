@@ -1224,6 +1224,18 @@ export interface AuthenticatedApi extends RpcTarget {
            copySecretsFrom?: string): Promise<void>;
 
   /**
+   * Begin a subscription OAuth login for an AI provider (device-code flow). Returns a
+   * device code the client shows/opens, plus an `attempt` stub. Call
+   * `attempt.addModel()` to wait for authorization and persist the model in one
+   * user-DO RPC. Credentials never leave that Durable Object. Dispose `attempt` to
+   * abandon.
+   */
+  beginAiProviderOAuth(provider: AiOAuthProvider): Promise<{
+    device: AiProviderOAuthDeviceCode;
+    attempt: AiProviderOAuthAttempt;
+  }>;
+
+  /**
    * Gets the profile and configuration of a model the user added by hand, i.e. not one provided
    * by the deployment's AI Gateway configuration, with its secrets withheld.
    */
@@ -5092,13 +5104,26 @@ export type CloudflareAccountOption = {
  * model behind each request (see AUTO_ROUTER_MODEL_ID); it exists only inside a gateway.
  */
 export type AiModelProvider =
-    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "cloudflare-auto-router";
+    "openai" | "anthropic" | "google" | "cloudflare" | "ollama" | "xai" | "cloudflare-auto-router";
+
+/**
+ * Providers that can authenticate via a consumer subscription OAuth flow (no API key
+ * required). Device-code login is used so the Workshop backend never hosts an OAuth
+ * callback server.
+ */
+export type AiOAuthProvider = "xai";
+
+/** Reasoning effort for models that expose it (OpenAI Responses / xAI Grok, etc.). */
+export type AiReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Selectable efforts by provider and exact model ID, from the server's model catalog. */
+export type AiReasoningCapabilities = Partial<Record<AiModelProvider, Record<string, AiReasoningEffort[]>>>;
 
 /** The model ID of AI Gateway's Auto Router, the one model of "cloudflare-auto-router". */
 export const AUTO_ROUTER_MODEL_ID = "cloudflare/auto";
 
 /** Information about the AI gateway configuration. Returned by `AuthenticatedApi.getAiConfig()`. */
-export type AiGatewayInfo = {
+export type AiGatewayInfo = ({
   enabled: true;
   /**
    * The providers the deployment enables: the ones CF_AI_GATEWAY_PROVIDERS lists and the ones its
@@ -5120,7 +5145,52 @@ export type AiGatewayInfo = {
   userModelsEnabled: boolean;
 } | {
   enabled: false;
+}) & {
+  /** Optional for compatibility with older servers. Unknown models use their default settings. */
+  reasoningEfforts?: AiReasoningCapabilities;
 };
+
+/**
+ * OAuth tokens for a subscription-backed AI provider. Stored on the user Durable Object with
+ * the model config and refreshed server-side before chat turns when `expires` is near. Never
+ * returned to the client and not accepted on `AuthenticatedApi.addModel()`.
+ */
+export type AiModelOAuthCredential = {
+  /** Short-lived access token used as the provider bearer credential. */
+  access: string;
+  /** Long-lived refresh token used to mint new access tokens. */
+  refresh: string;
+  /** Epoch ms after which `access` should be treated as expired (already skewed early). */
+  expires: number;
+};
+
+/** Device-code challenge shown while the user authorizes a subscription AI provider. */
+export type AiProviderOAuthDeviceCode = {
+  /** Short code the user confirms on the provider's verification page. */
+  userCode: string;
+  /**
+   * HTTPS URL the client opens (may include the user code as a query param when the
+   * provider returns `verification_uri_complete`).
+   */
+  verificationUri: string;
+  /** Seconds until the device code expires. */
+  expiresInSeconds: number;
+};
+
+/**
+ * A pending subscription OAuth attempt started by `AuthenticatedApi.beginAiProviderOAuth()`.
+ * Holding this stub is the capability to finish sign-in and persist the model; dispose it to
+ * abandon. Tokens never appear on this interface.
+ */
+export interface AiProviderOAuthAttempt extends RpcTarget {
+  /**
+   * Persist a model using this attempt's credentials. Waits for authorization if
+   * needed, then writes the model on the user Durable Object in the same RPC.
+   * `config.oauth` must be omitted — tokens are attached server-side. The attempt
+   * is consumed and cannot be reused.
+   */
+  addModel(profile: AiChatAuthorInfo, config: AiModelConfig): Promise<void>;
+}
 
 /**
  * How a deployment offers one of the models it provides through AI Gateway:
@@ -5350,11 +5420,26 @@ export type AiModelConfig = {
   /**
    * Secret API token for the respective provider, for billing purposes. For providers "anthropic",
    * "openai", and "ollama", an empty token means no key is sent at all, e.g. because a proxy
-   * authenticated through `extraHeaders` supplies its own.
+   * authenticated through `extraHeaders` supplies its own. Empty string when the model
+   * authenticates via `oauth` instead.
    *
    * @secret
    */
   apiToken: string;
+
+  /**
+   * Subscription OAuth credentials (e.g. SuperGrok / X Premium). Server-side only: written by
+   * `AiProviderOAuthAttempt.addModel()` and read by inference. Clients must omit this field.
+   *
+   * @secret
+   */
+  oauth?: AiModelOAuthCredential;
+
+  /**
+   * Preferred reasoning effort for direct/BYOK models that support it. Defaults to provider/handle
+   * defaults when omitted (currently medium for OpenAI Responses-style APIs, high for Grok 4.5+).
+   */
+  reasoningEffort?: AiReasoningEffort;
 
   /**
    * Cloudflare account ID owning the Workers AI deployment the token authorizes. Required for
@@ -5434,7 +5519,7 @@ export type AutoRouterPool = { models: string[] } | { providers: AiModelProvider
  * the stored value. It has none of the fields that only a deployment sets on its own models.
  */
 export type RedactedAiModelConfig = Omit<AiModelConfig,
-    "apiToken" | "extraHeaders" | "reasoning" | "compactionInputBudget" | "behavesLike" |
+    "apiToken" | "oauth" | "extraHeaders" | "reasoning" | "compactionInputBudget" | "behavesLike" |
     "capabilities" | "autoRouterPool"> & {
   /**
    * `AiModelConfig.apiToken`, or null if withheld.
@@ -5442,6 +5527,9 @@ export type RedactedAiModelConfig = Omit<AiModelConfig,
    * @secret
    */
   apiToken: string | null;
+
+  /** True when the stored model authenticates via server-held subscription OAuth tokens. */
+  hasOAuth?: boolean;
 
   /**
    * `AiModelConfig.extraHeaders`, with each value null if withheld.
@@ -5494,6 +5582,15 @@ type SuggestedModel = {
 
   /** The model's kind; absent means `"language"`. */
   kind?: ModelKind;
+
+  /** Default reasoning effort when the model supports it. */
+  reasoningEffort?: AiReasoningEffort;
+
+  /**
+   * When true, the model is intended to be added via subscription OAuth (e.g. SuperGrok),
+   * not an API key. The add-model UI still allows an API-key fallback.
+   */
+  oauthPreferred?: boolean;
 };
 
 // The literal is kept apart from the export so SuggestedModelId can derive the model ids from it.
@@ -5587,6 +5684,44 @@ const SUGGESTED_MODEL_CATALOG = {
   "google": {
     "gemini-4-neon": {name: "Gemini 4 Neon", contextWindow: 1048576},
     "gemini-3.6-flash": {name: "Gemini 3.6 Flash", contextWindow: 1048576, hidden: true},
+  },
+  "xai": {
+    // Subscription (SuperGrok / SuperGrok Heavy / X Premium+) is the normal path; API keys work too.
+    // Model ids match api.x.ai (openai-responses).
+    "grok-4.7": {
+      name: "Grok 4.7 (SuperGrok)",
+      contextWindow: 500000,
+      outputLimit: 128000,
+      reasoningEffort: "high",
+      oauthPreferred: true,
+    },
+    "grok-4.6": {
+      name: "Grok 4.6 (SuperGrok)",
+      contextWindow: 500000,
+      outputLimit: 128000,
+      reasoningEffort: "high",
+      oauthPreferred: true,
+    },
+    "grok-4.5": {
+      name: "Grok 4.5 (SuperGrok)",
+      contextWindow: 500000,
+      outputLimit: 128000,
+      reasoningEffort: "high",
+      oauthPreferred: true,
+    },
+    "grok-4.3": {
+      name: "Grok 4.3 (SuperGrok)",
+      contextWindow: 1000000,
+      outputLimit: 30000,
+      oauthPreferred: true,
+    },
+    "grok-build-0.1": {
+      name: "Grok Build 0.1 (SuperGrok)",
+      contextWindow: 256000,
+      outputLimit: 128000,
+      oauthPreferred: true,
+      hidden: true,
+    },
   },
   "ollama": {
   },

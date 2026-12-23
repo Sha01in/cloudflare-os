@@ -23,6 +23,7 @@ const MODELS_DEV_PROVIDER_IDS: Record<AiModelProvider, string | null> = {
   openai: 'openai',
   google: 'google',
   cloudflare: 'cloudflare-workers-ai',
+  xai: null,
   ollama: null,
   // No model can be added under it: Auto Router is the gateway's one model of its own.
   'cloudflare-auto-router': null,

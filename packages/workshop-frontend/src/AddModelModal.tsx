@@ -1,6 +1,9 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Dialog, Button, Input, Select, Collapsible, useKumoToastManager } from '@cloudflare/kumo'
-import { AiChatAuthorInfo, AiModelProvider, AiGatewayInfo, RedactedAiModelConfig, SUGGESTED_MODELS, modelKind } from '@gadgets/workshop-shared/api'
+import {
+  AiChatAuthorInfo, AiModelConfig, AiModelProvider, AiGatewayInfo, AiOAuthProvider,
+  AiReasoningEffort, RedactedAiModelConfig, SUGGESTED_MODELS, modelKind,
+} from '@gadgets/workshop-shared/api'
 import { RpcStub } from 'capnweb'
 import { AuthenticatedApi } from '@gadgets/workshop-shared/api'
 import { ExtraHeadersEditor } from './features/ai-models/ExtraHeadersEditor'
@@ -39,9 +42,30 @@ const API_TOKEN_PLACEHOLDERS: Record<AiModelProvider, string> = {
   openai: 'sk-...',
   google: 'AIza...',
   cloudflare: 'Cloudflare API token',
+  xai: 'xai-...',
   ollama: '(optional)',
   // Never shown: Auto Router's one model is the deployment's (see AiGatewayInfo.enabledProviders).
   'cloudflare-auto-router': '',
+}
+
+const OAUTH_PROVIDERS = new Set<AiModelProvider>(['xai'])
+
+const EFFORT_LABELS: Record<AiReasoningEffort, string> = {
+  none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High',
+  xhigh: 'Extra high (xhigh)', max: 'Maximum (max)',
+}
+
+function isOAuthProvider(provider: AiModelProvider): provider is AiOAuthProvider {
+  return OAUTH_PROVIDERS.has(provider)
+}
+
+function suggestedPrefersOAuth(provider: AiModelProvider, modelId: string): boolean {
+  return !!SUGGESTED_MODELS[provider]?.[modelId]?.oauthPreferred
+}
+
+function defaultEffort(provider: AiModelProvider, modelId: string | undefined): AiReasoningEffort | undefined {
+  if (!modelId) return undefined
+  return SUGGESTED_MODELS[provider]?.[modelId]?.reasoningEffort
 }
 
 // Providers whose client can send no API key at all, so a proxy that extra headers authenticate
@@ -88,10 +112,14 @@ function buildOptions(gatewayMode: boolean, enabledProviders: Set<string> | null
   for (const provider of providerOrder) {
     // Auto Router's one model is the deployment's; it runs only through a gateway.
     if (provider === 'cloudflare-auto-router') continue
-    if (enabledProviders && !enabledProviders.has(provider)) continue
+    const oauthProvider = isOAuthProvider(provider)
+    // Gateway mode hides non-enabled API-key providers, but subscription OAuth models stay
+    // available because they bill the user's plan, not the gateway.
+    if (enabledProviders && !enabledProviders.has(provider) && !oauthProvider) continue
 
-    // In gateway mode, suggested models are already built-in, so don't list them.
-    if (!gatewayMode) {
+    // In gateway mode, suggested API-key models are already built-in. Still list OAuth
+    // subscription models so SuperGrok etc. can be added on top of gateway mode.
+    if (!gatewayMode || oauthProvider) {
       for (const [modelId, model] of Object.entries(SUGGESTED_MODELS[provider])) {
         if (model.hidden || (chatModelsOnly && model.kind === 'decision')) continue
         options.push({
@@ -135,6 +163,24 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   // Token limits are specific to a model, so a clone doesn't inherit them.
   const [contextWindow, setContextWindow] = useState(editing ? String(source!.config.contextWindow ?? '') : '')
   const [outputLimit, setOutputLimit] = useState(editing ? String(source!.config.outputLimit ?? '') : '')
+  const [reasoningEffort, setReasoningEffort] = useState<AiReasoningEffort | undefined>(
+    editing ? source!.config.reasoningEffort : undefined,
+  )
+  const modelEfforts = selection
+    ? aiConfig?.reasoningEfforts?.[selection.provider]?.[modelId.trim()]
+    : undefined
+  const effortOptions = Array.isArray(modelEfforts) ? modelEfforts : []
+  const selectedEffort = reasoningEffort && effortOptions.includes(reasoningEffort)
+    ? reasoningEffort : undefined
+
+  // OAuth / subscription sign-in
+  const [useApiKeyFallback, setUseApiKeyFallback] = useState(
+    source !== null && !source.config.hasOAuth,
+  )
+  const [oauthBusy, setOauthBusy] = useState(false)
+  const [oauthUserCode, setOauthUserCode] = useState<string | null>(null)
+  const [oauthVerificationUri, setOauthVerificationUri] = useState<string | null>(null)
+  const oauthAttemptRef = useRef<{ [Symbol.dispose](): void } | null>(null)
 
   // Validation errors
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -153,9 +199,15 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   const storedSecretsUsable = source !== null && apiUrl.trim() === (source.config.apiUrl ?? '')
   const effectiveApiToken = apiToken === null && !storedSecretsUsable ? '' : apiToken
 
+  const disposeOauthAttempt = () => {
+    oauthAttemptRef.current?.[Symbol.dispose]()
+    oauthAttemptRef.current = null
+  }
+
   // Reset all state when dialog closes
   useEffect(() => {
     if (!visible) {
+      disposeOauthAttempt()
       setSelection(null)
       setSelectValue(undefined)
       setModelId('')
@@ -166,13 +218,27 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       setHeaderRows([])
       setContextWindow('')
       setOutputLimit('')
+      setReasoningEffort(undefined)
+      setUseApiKeyFallback(false)
+      setOauthBusy(false)
+      setOauthUserCode(null)
+      setOauthVerificationUri(null)
       setErrors({})
       setHeaderErrors({})
       setAdvancedOpen(false)
     }
   }, [visible])
 
+  // Dispose any in-flight OAuth attempt on unmount.
+  useEffect(() => () => disposeOauthAttempt(), [])
+
   const handleModelSelect = (value: string) => {
+    disposeOauthAttempt()
+    setOauthBusy(false)
+    setOauthUserCode(null)
+    setOauthVerificationUri(null)
+    setUseApiKeyFallback(false)
+
     setSelectValue(value)
     setErrors({})
     setHeaderErrors({})
@@ -182,9 +248,11 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     if (sel.type === 'custom') {
       setModelId('')
       setDisplayName('')
+      setReasoningEffort(undefined)
     } else {
       setModelId(sel.modelId)
       setDisplayName(sel.displayName)
+      setReasoningEffort(defaultEffort(sel.provider, sel.modelId))
     }
     setApiToken('')
     setAccountId('')
@@ -194,7 +262,17 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     setOutputLimit('')
   }
 
-  const validate = (): boolean => {
+  const keepingStoredOAuth =
+    source !== null && !!source.config.hasOAuth && storedSecretsUsable && !useApiKeyFallback
+
+  const wantsOAuth =
+    source === null &&
+    !!selection &&
+    isOAuthProvider(selection.provider) &&
+    !useApiKeyFallback &&
+    (selection.type === 'custom' || suggestedPrefersOAuth(selection.provider, selection.modelId))
+
+  const validate = (forOAuth = false): boolean => {
     const newErrors: Record<string, string> = {}
 
     if (!selection) {
@@ -212,7 +290,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
 
     const isOllama = selection?.provider === 'ollama'
     const isCloudflare = selection?.provider === 'cloudflare'
-    const showCredentials = !gatewayMode
+    const showCredentials = !gatewayMode && !forOAuth && !wantsOAuth && !keepingStoredOAuth
 
     if (showCredentials && selection && isTokenRequired(selection.provider, headerRows) && effectiveApiToken?.trim() === '') {
       newErrors.apiToken = apiToken === null
@@ -253,36 +331,47 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     return Object.keys(newErrors).length === 0 && Object.keys(newHeaderErrors).length === 0
   }
 
+  const buildProfileAndConfig = (): { profile: AiChatAuthorInfo; config: RedactedAiModelConfig } => {
+    const isSuggested = selection!.type === 'suggested'
+    const finalModelId = isSuggested ? selection!.modelId : modelId.trim()
+    const finalDisplayName = isSuggested ? selection!.displayName : displayName.trim()
+
+    const profile: AiChatAuthorInfo = {
+      type: 'agent',
+      // A model's ID is its identity to chats and settings, so editing never changes it.
+      id: editing ? source!.profile.id : finalModelId,
+      name: finalDisplayName,
+    }
+
+    const extraHeaders = gatewayMode ? undefined : headerRowsToRecord(headerRows)
+    const contextWindowTokens = parseTokenLimit(contextWindow)
+    const outputLimitTokens = parseTokenLimit(outputLimit)
+    const config: RedactedAiModelConfig = {
+      provider: selection!.provider,
+      model: finalModelId,
+      apiToken: gatewayMode || keepingStoredOAuth ? '' : effectiveApiToken?.trim() ?? null,
+      ...(selectedEffort ? { reasoningEffort: selectedEffort } : {}),
+      ...(!gatewayMode && accountId.trim() && { accountId: accountId.trim() }),
+      ...(!gatewayMode && apiUrl.trim() && { apiUrl: apiUrl.trim() }),
+      ...(extraHeaders && { extraHeaders }),
+      ...(contextWindowTokens && { contextWindow: contextWindowTokens }),
+      ...(outputLimitTokens && { outputLimit: outputLimitTokens }),
+    }
+
+    return { profile, config }
+  }
+
   const handleSubmit = async () => {
+    if (wantsOAuth) {
+      await handleOAuthSignIn()
+      return
+    }
+
     if (!validate()) return
 
     setLoading(true)
     try {
-      const isSuggested = selection!.type === 'suggested'
-      const finalModelId = isSuggested ? selection!.modelId : modelId.trim()
-      const finalDisplayName = isSuggested ? selection!.displayName : displayName.trim()
-
-      const profile: AiChatAuthorInfo = {
-        type: 'agent',
-        // A model's ID is its identity to chats and settings, so editing never changes it.
-        id: editing ? source!.profile.id : finalModelId,
-        name: finalDisplayName,
-      }
-
-      const extraHeaders = gatewayMode ? undefined : headerRowsToRecord(headerRows)
-      const contextWindowTokens = parseTokenLimit(contextWindow)
-      const outputLimitTokens = parseTokenLimit(outputLimit)
-      const config: RedactedAiModelConfig = {
-        provider: selection!.provider,
-        model: finalModelId,
-        apiToken: gatewayMode ? '' : effectiveApiToken?.trim() ?? null,
-        ...(!gatewayMode && accountId.trim() && { accountId: accountId.trim() }),
-        ...(!gatewayMode && apiUrl.trim() && { apiUrl: apiUrl.trim() }),
-        ...(extraHeaders && { extraHeaders }),
-        ...(contextWindowTokens && { contextWindow: contextWindowTokens }),
-        ...(outputLimitTokens && { outputLimit: outputLimitTokens }),
-      }
-
+      const { profile, config } = buildProfileAndConfig()
       if (editing) {
         await authenticatedApi.updateModel(profile, config)
       } else {
@@ -302,12 +391,59 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     }
   }
 
+  const handleOAuthSignIn = async () => {
+    if (!selection || !isOAuthProvider(selection.provider)) return
+    if (!validate(true)) return
+
+    disposeOauthAttempt()
+    setOauthBusy(true)
+    setLoading(true)
+    setErrors({})
+    setHeaderErrors({})
+
+    try {
+      const { device, attempt } = await authenticatedApi.beginAiProviderOAuth(selection.provider)
+      oauthAttemptRef.current = attempt
+      setOauthUserCode(device.userCode)
+      setOauthVerificationUri(device.verificationUri)
+
+      // Open the provider verification page. User confirms the code (or completes if URI embeds it).
+      window.open(device.verificationUri, '_blank', 'noopener,noreferrer')
+
+      // addModel waits for the device grant on the user DO, then persists. Do not wait() first:
+      // a completed grant is memory-only and would be lost if the DO evicted between RPCs.
+      const { profile, config } = buildProfileAndConfig()
+      const oauthConfig: AiModelConfig = {
+        ...config,
+        apiToken: '',
+        extraHeaders: undefined,
+      }
+      await attempt.addModel(profile, oauthConfig)
+      toasts.add({ title: 'Signed in and model added', variant: 'success' })
+      onSuccess()
+    } catch (error: any) {
+      console.error('Failed SuperGrok OAuth:', error)
+      const message = typeof error?.message === 'string' && error.message
+        ? error.message
+        : 'Failed to sign in with SuperGrok'
+      toasts.add({ title: message, variant: 'error' })
+    } finally {
+      disposeOauthAttempt()
+      setOauthBusy(false)
+      setLoading(false)
+      setOauthUserCode(null)
+      setOauthVerificationUri(null)
+    }
+  }
+
   const options = buildOptions(gatewayMode, enabledProviders, chatModelsOnly)
   const showCustomFields = selection?.type === 'custom'
   const example = selection ? exampleModel(selection.provider) : null
   const isOllama = selection?.provider === 'ollama'
   const isCloudflare = selection?.provider === 'cloudflare'
-  const showCredentials = !gatewayMode
+  const isXai = selection?.provider === 'xai'
+  const showCredentials = !gatewayMode && !!selection && (!wantsOAuth || useApiKeyFallback) && !keepingStoredOAuth
+  const showEffort = effortOptions.length > 0
   const tokenRequired = selection !== null && isTokenRequired(selection.provider, headerRows)
   const title = { add: 'Add AI Model', edit: 'Edit AI Model', clone: 'Clone AI Model' }[mode.type]
 
@@ -339,12 +475,13 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             />
           ) : (
           <Select
-            label={gatewayMode ? 'Select Provider' : 'Select Model'}
+            label={gatewayMode ? 'Select Model or Provider' : 'Select Model'}
             className="w-full text-sm"
-            placeholder={gatewayMode ? 'Choose a provider...' : 'Choose an AI model...'}
+            placeholder={gatewayMode ? 'Choose a model or provider...' : 'Choose an AI model...'}
             value={selectValue}
             onValueChange={(v) => handleModelSelect(v as string)}
             error={errors.selection}
+            disabled={oauthBusy}
             renderValue={(v) => {
               const opt = options.find(o => o.value === v)
               return opt?.label ?? String(v)
@@ -376,8 +513,12 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
                 placeholder={`e.g., ${example!.modelId}`}
                 description={`The model identifier as specified by the provider (e.g., '${example!.modelId}')`}
                 value={modelId}
-                disabled={editing}
-                onChange={(e) => { setModelId(e.target.value); setErrors(prev => ({ ...prev, modelId: '' })) }}
+                disabled={editing || oauthBusy}
+                onChange={(e) => {
+                  setModelId(e.target.value)
+                  setReasoningEffort(undefined)
+                  setErrors(prev => ({ ...prev, modelId: '' }))
+                }}
                 error={errors.modelId}
                 variant={errors.modelId ? 'error' : 'default'}
               />
@@ -387,11 +528,99 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
                 placeholder={`e.g., ${example!.name}`}
                 description="Human-readable name shown in the UI"
                 value={displayName}
+                disabled={oauthBusy}
                 onChange={(e) => { setDisplayName(e.target.value); setErrors(prev => ({ ...prev, displayName: '' })) }}
                 error={errors.displayName}
                 variant={errors.displayName ? 'error' : 'default'}
               />
             </>
+          )}
+
+          {/* Only expose efforts supported by this exact model and our inference adapter. */}
+          {showEffort && selection && (
+            <Select
+              label="Reasoning effort"
+              className="w-full text-sm"
+              placeholder="Default"
+              value={selectedEffort ?? 'default'}
+              onValueChange={(v) => setReasoningEffort(v === 'default' ? undefined : v as AiReasoningEffort)}
+              disabled={oauthBusy}
+              description="How much the model thinks before answering. Higher effort can take longer."
+              renderValue={(v) => v === 'default' ? 'Default' : EFFORT_LABELS[v as AiReasoningEffort]}
+            >
+              <Select.Option value="default">Default</Select.Option>
+              {effortOptions.map(opt => (
+                <Select.Option key={opt} value={opt}>
+                  {EFFORT_LABELS[opt]}
+                </Select.Option>
+              ))}
+            </Select>
+          )}
+
+          {/* SuperGrok / subscription OAuth */}
+          {wantsOAuth && (
+            <div className="rounded-lg border border-kumo-line bg-kumo-tint/40 px-4 py-3 space-y-2">
+              <p className="text-sm font-medium text-kumo-default">
+                Sign in with SuperGrok or X Premium
+              </p>
+              <p className="text-xs text-kumo-subtle">
+                Uses your xAI subscription (SuperGrok / SuperGrok Heavy / X Premium+). No API key needed.
+              </p>
+              {oauthUserCode && (
+                <div className="rounded-md bg-kumo-base border border-kumo-line px-3 py-2">
+                  <p className="text-xs text-kumo-subtle mb-1">Confirm this code if prompted:</p>
+                  <p className="text-lg font-mono tracking-widest text-kumo-default">{oauthUserCode}</p>
+                  {oauthVerificationUri && (
+                    <a
+                      href={oauthVerificationUri}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs text-kumo-brand hover:underline mt-1 inline-block"
+                    >
+                      Open verification page
+                    </a>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="text-xs text-kumo-subtle hover:text-kumo-default underline"
+                onClick={() => setUseApiKeyFallback(true)}
+                disabled={oauthBusy}
+              >
+                Use an xAI API key instead
+              </button>
+            </div>
+          )}
+
+          {keepingStoredOAuth && (
+            <div className="rounded-lg border border-kumo-line bg-kumo-tint/40 px-4 py-3 space-y-2">
+              <p className="text-sm font-medium text-kumo-default">
+                Signed in with SuperGrok
+              </p>
+              <p className="text-xs text-kumo-subtle">
+                Your stored SuperGrok subscription credentials will be kept.
+              </p>
+              <button
+                type="button"
+                className="text-xs text-kumo-subtle hover:text-kumo-default underline"
+                onClick={() => setUseApiKeyFallback(true)}
+                disabled={oauthBusy}
+              >
+                Switch to an xAI API key instead
+              </button>
+            </div>
+          )}
+
+          {selection && isOAuthProvider(selection.provider) && useApiKeyFallback && (source === null || !!source.config.hasOAuth) && (
+            <button
+              type="button"
+              className="text-xs text-kumo-subtle hover:text-kumo-default underline"
+              onClick={() => setUseApiKeyFallback(false)}
+              disabled={oauthBusy}
+            >
+              {source ? 'Keep SuperGrok sign-in' : 'Back to SuperGrok sign-in'}
+            </button>
           )}
 
           {/* Cloudflare account ID (the Workers AI REST endpoint is account-scoped) */}
@@ -418,6 +647,8 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
                   ? 'Optional for local Ollama access'
                   : isCloudflare
                   ? 'An API token with Workers AI Read + Edit permissions (in the dashboard: Workers AI > Use REST API > Create a Workers AI API Token)'
+                  : isXai
+                  ? 'Your xAI API key (console.x.ai). Prefer SuperGrok sign-in if you have a subscription.'
                   : TOKEN_OPTIONAL_WITH_HEADERS.has(selection.provider)
                   ? `Your ${PROVIDER_LABELS[selection.provider]} API token for billing. Leave blank if the extra headers under Advanced Settings authenticate you to a proxy that supplies its own key.`
                   : `Your ${PROVIDER_LABELS[selection.provider]} API token for billing`
@@ -509,9 +740,9 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             variant="primary"
             onClick={handleSubmit}
             loading={loading}
-            disabled={!selection}
+            disabled={!selection || oauthBusy}
           >
-            {editing ? 'Save Changes' : 'Add Model'}
+            {wantsOAuth ? 'Sign in with SuperGrok' : editing ? 'Save Changes' : 'Add Model'}
           </Button>
         </div>
       </Dialog>

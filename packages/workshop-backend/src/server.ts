@@ -1,7 +1,7 @@
 import { RpcStub, RpcTarget, newHttpBatchRpcResponse, newWebSocketRpcSession, RpcSessionOptions } from "capnweb";
 import { validateRpc } from "capnweb-validate";
 import type { JWTPayload } from "jose";
-import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, RedactedAiModelConfig, AiGatewayInfo, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, isUrlId, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia, type AdminAccessGrant, type FeedbackReportEntry, type FeedbackReportImage, type FeedbackReportInput, type OwnFeedbackReport, type OwnFeedbackReportPage, FEEDBACK_REPORT_ERROR_CODES, createFeedbackReportError } from '@gadgets/workshop-shared/api';
+import { PublicApi, ROUTER_TAG_PROBE_PATH, VERSION_PATH, AuthenticatedApi, Overseer, WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, AiOAuthProvider, AiProviderOAuthAttempt, AiProviderOAuthDeviceCode, RedactedAiModelConfig, AiGatewayInfo, ModelKind, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, ObserverConfigCallback, BlueprintLibrarySummary, BlueprintPublicInfo, BlueprintUserSummary, BlueprintBindingAssignment, AgentSpawnerConfig, WorkpieceId, BLUEPRINT_SCREENSHOT_PATH_PREFIX, BLUEPRINT_SCREENSHOT_R2_PREFIX, blueprintScreenshotUrl, ServerConfig, CloudflareUsageInfo, CloudflareAccountOption, LoginAttempt, GatekeeperAppInfo, AdminApi, GatekeeperVendorInfo, OutputFormatOffer, ListOutputsResult, UserDirectoryRecord, createOpenWorkspaceError, getOpenWorkspaceErrorCode, OPEN_WORKSPACE_ERROR_CODES, isUrlId, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, NotificationSubscriber, NotificationMute, WebPushSubscription, type UnreadStateSubscriber, AdminVia, type AdminAccessGrant, type FeedbackReportEntry, type FeedbackReportImage, type FeedbackReportInput, type OwnFeedbackReport, type OwnFeedbackReportPage, FEEDBACK_REPORT_ERROR_CODES, createFeedbackReportError } from '@gadgets/workshop-shared/api';
 import type { UiFeatureFlags } from "@gadgets/workshop-shared/feature-flags";
 import type { FrequentVisit, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UserPreferencesUpdate, UserPreferencesSubscriber, VisitTarget, WorkspaceHooksSubscriber, WorkspaceSummarySubscriber, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
 import { backendVersion, getServerConfig } from "./deployment-config.js";
@@ -16,7 +16,7 @@ import { deploymentOutputForBlueprint, listFormatOffers, readAdminConfig } from 
 // Re-export the optional-feature Durable Objects + entrypoints so they can be bound in wrangler.
 export { PendingLogin, LoginConnectCallbackImpl };
 import { GatekeeperUiFrame, GatekeeperUserSelection } from "@gadgets/workshop-shared/gatekeeper";
-import { DecisionModelGatekeeper, LanguageModelGatekeeper } from "./ai-models";
+import { DecisionModelGatekeeper, getAiReasoningCapabilities, LanguageModelGatekeeper } from "./ai-models";
 import { getGatewayModels } from "./ai-gateway.js";
 import { AdminSettings, AdminApiImpl } from "./admin-settings.js";
 import { blueprintContentKey, buildBlueprintArchiveStream, sanitizeBlueprintOutput, parseBlueprintArchive, randomBlueprintId } from "./blueprint-archive.js";
@@ -204,6 +204,22 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
            copySecretsFrom?: string): Promise<void> {
     return this.#user.addModel(profile, config, copySecretsFrom);
   }
+  beginAiProviderOAuth(provider: AiOAuthProvider): Promise<{
+    device: AiProviderOAuthDeviceCode;
+    attempt: AiProviderOAuthAttempt;
+  }> {
+    return this.#beginAiProviderOAuth(provider);
+  }
+
+  async #beginAiProviderOAuth(provider: AiOAuthProvider): Promise<{
+    device: AiProviderOAuthDeviceCode;
+    attempt: AiProviderOAuthAttempt;
+  }> {
+    const { device, attempt } = await this.#user.beginAiProviderOAuth(provider);
+    // Same shape as startGatekeeperLogin: wrap the DO-side target so the wire type is a
+    // Worker RpcTarget. addModel() still runs on the user DO (tokens stay there).
+    return { device, attempt: new AiProviderOAuthAttemptProxy(attempt) };
+  }
   getModelConfig(id: string): Promise<{profile: AiChatAuthorInfo, config: RedactedAiModelConfig}> {
     return retryOnDoReset(() => this.#user.getModelConfig(id));
   }
@@ -336,15 +352,17 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
 
   async getAiConfig(): Promise<AiGatewayInfo> {
     let models = await getGatewayModels(this.env);
+    const reasoningEfforts = getAiReasoningCapabilities();
     if (models) {
       return {
         enabled: true,
         enabledProviders: models.addableProviders,
         builtInModelIds: models.all.map(model => model.id),
         userModelsEnabled: models.userModels,
+        reasoningEfforts,
       };
     } else {
-      return { enabled: false };
+      return { enabled: false, reasoningEfforts };
     }
   }
 
@@ -908,6 +926,24 @@ class LoginAttemptImpl extends RpcTarget implements LoginAttempt {
 
   async receive(): Promise<string | null> {
     return await this.pending.receive();
+  }
+}
+
+// Forwards SuperGrok device-code wait/addModel to the user DO attempt. Tokens never enter this
+// Worker; disposing cancels the DO-side poll.
+@validateRpc()
+class AiProviderOAuthAttemptProxy extends RpcTarget implements AiProviderOAuthAttempt {
+  constructor(private inner: AiProviderOAuthAttempt) {
+    super();
+  }
+
+  addModel(profile: AiChatAuthorInfo, config: AiModelConfig): Promise<void> {
+    return this.inner.addModel(profile, config);
+  }
+
+  [Symbol.dispose](): void {
+    const disposable = this.inner as AiProviderOAuthAttempt & { [Symbol.dispose]?: () => void };
+    disposable[Symbol.dispose]?.();
   }
 }
 

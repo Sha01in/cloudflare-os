@@ -12,6 +12,7 @@ export const PROVIDER_LABELS: Record<AiModelProvider, string> = {
   openai: 'OpenAI',
   google: 'Google',
   cloudflare: 'Cloudflare Workers AI',
+  xai: 'xAI (Grok / SuperGrok)',
   ollama: 'Ollama',
   'cloudflare-auto-router': 'AI Gateway Auto Router',
 }

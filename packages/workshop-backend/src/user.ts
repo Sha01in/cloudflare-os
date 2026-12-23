@@ -1,8 +1,8 @@
-import { RpcStub } from "capnweb";
+import { RpcStub, RpcTarget } from "capnweb";
 import type { BoundHookInfo, ChatReadState, ChatTimelineHead, FrequentVisit, OutputsSubscriber, OwnBlueprintsSubscriber, UnreadStateScope, UnreadStateSubscriber, UserPreferences, UserPreferencesSubscriber, UserPreferencesUpdate, UserUnreadState, UnreadThread, UserUnreadSummary, VisitTarget, WorkpieceId, WorkspaceHooks, WorkspaceHooksSubscriber, WorkspaceSummary, WorkspaceSummarySubscriber, WorkspaceUnreadSummary, WorkspacesSubscriber } from "@gadgets/workshop-shared/api";
 import type { WorkspaceListing } from "./workspace-listing.js";
 import { ADMIN_ACCESS_ERROR_CODES, ADMIN_GRANT_LIFETIME_SECONDS, FEEDBACK_REPORT_ERROR_CODES, MAX_PREFERENCES_SIZE, RECENT_THREADS_LIMIT, blueprintScreenshotUrl, createAdminAccessError, createFeedbackReportError, type AdminAccessGrant, type AdminUserView } from "@gadgets/workshop-shared/api";
-import { WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart, type WebPushSubscription } from '@gadgets/workshop-shared/api';
+import { WorkspaceMetadataWithTimestamps, AiChatAuthorInfo, AiModelConfig, AiModelOAuthCredential, AiOAuthProvider, AiProviderOAuthAttempt, AiProviderOAuthDeviceCode, RedactedAiModelConfig, ModelKind, modelKind, CollaboratorRole, ConnectedAccountsSubscriber, ConnectedAccountsFilter, GatekeeperVendorFilter, BlueprintMetadata, BlueprintLibrarySummary, BlueprintSource, BlueprintUserSummary, BLUEPRINT_SCREENSHOT_R2_PREFIX, GatekeeperVendorInfo, OutputSummary, ListOutputsResult, AUTH_ERROR_CODES, createAuthError, ConnectFlowStart, validateCommitEmail, NotificationSubscriber, NotificationMute, UserNotification, type DeviceSessionHandoffStart, type WebPushSubscription } from '@gadgets/workshop-shared/api';
 import { AccessDescription, ActionDescription, Gatekeeper, GatekeeperUser, GatekeeperUserVerifier, GatekeeperVendor, AccountDescription, VendorDescription, GatekeeperConnectCallback, ConnectHandoff, SupportedResource, ResourceConfiguratorFrame, AppUiContext, GatekeeperUiFrame, GatekeeperUserSelection, GatekeeperUserSelectionExchange, RedeemedGatekeeperUserSelection, getResourceTypeId, findResourceType, resolveRequestedResource } from "@gadgets/workshop-shared/gatekeeper";
 import { isMissingMethod } from "./share-preflight.js";
 import { shouldAutoProvisionAccount, ambientGatekeeperMode } from "./provisioning-policy.js";
@@ -20,6 +20,13 @@ import { chatKey, chatKeyPrefix } from "./storage-schema/overseer-storage.js";
 import { recordAnalytics } from "./analytics";
 import { createWorkshopLogger } from "./observability";
 import { getGatewayModels, type GatewayModels } from "./ai-gateway.js";
+import {
+  pollXaiDeviceTokens,
+  refreshAiModelOAuthIfNeeded,
+  requestXaiDeviceCode,
+  toDeviceCodeInfo,
+  type DeviceAuthorization,
+} from "./ai-provider-oauth.js";
 import { utcDayKey, nextUtcMidnightIso, DailyQuotaResult } from "./ai-gateway-billing/limits/config.js";
 import { isCloudflareLimitsEnabled } from "./ai-gateway-billing/config.js";
 import type { AdminSettings } from "./admin-settings.js";
@@ -230,10 +237,12 @@ const withholdSecret = (secret: string) => secret === "" ? "" : null;
 
 /** Withholds the non-empty secrets of `config`, for returning it to a client. */
 function redactModelConfig(config: AiModelConfig): RedactedAiModelConfig {
-  let {apiToken, extraHeaders, ...rest} = config;
+  let {apiToken, oauth, extraHeaders, reasoning: _r, compactionInputBudget: _c, behavesLike: _b,
+      capabilities: _cap, autoRouterPool: _pool, ...rest} = config;
   return {
     ...rest,
     apiToken: withholdSecret(apiToken),
+    ...(oauth ? {hasOAuth: true} : {}),
     ...(extraHeaders && {extraHeaders: Object.fromEntries(
         Object.entries(extraHeaders).map(([name, value]) => [name, withholdSecret(value)]))}),
   };
@@ -246,6 +255,10 @@ function redactModelConfig(config: AiModelConfig): RedactedAiModelConfig {
  */
 function resolveWithheldSecrets(
     config: RedactedAiModelConfig, source?: AiModelConfig): AiModelConfig {
+  if ("oauth" in config && (config as AiModelConfig).oauth !== undefined) {
+    throw new Error(
+        "OAuth tokens cannot be supplied by the client. Sign in with the provider attempt instead.");
+  }
   let resolve = (secret: string | null, stored: string | undefined, what: string) => {
     if (secret !== null) return secret;
     if (!source) {
@@ -263,10 +276,20 @@ function resolveWithheldSecrets(
   let storedHeader = (name: string) => source?.extraHeaders && Object.hasOwn(source.extraHeaders, name)
       ? source.extraHeaders[name] : undefined;
 
-  let {apiToken, extraHeaders, ...rest} = config;
+  let {apiToken, hasOAuth: _hasOAuth, extraHeaders, ...rest} = config;
+  let resolvedToken = resolve(apiToken, source?.apiToken, "the API token");
+  // Preserve server-held OAuth tokens across edits/clones when endpoint is unchanged and no new
+  // API key replaces them.
+  let sameEndpoint = source !== undefined &&
+      source.provider === config.provider &&
+      (source.apiUrl ?? "") === (config.apiUrl ?? "");
+  let preservedOAuth = source?.oauth && sameEndpoint && resolvedToken === ""
+      ? source.oauth
+      : undefined;
   return {
     ...rest,
-    apiToken: resolve(apiToken, source?.apiToken, "the API token"),
+    apiToken: resolvedToken,
+    ...(preservedOAuth ? {oauth: preservedOAuth} : {}),
     ...(extraHeaders && {extraHeaders: Object.fromEntries(
         Object.entries(extraHeaders).map(([name, value]) =>
             [name, resolve(value, storedHeader(name), `the value of header "${name}"`)]))}),
@@ -358,6 +381,31 @@ async function checkGatekeeperVendorFilter(
   }
 }
 
+type PendingAiOAuth = {
+  provider: AiOAuthProvider;
+  device: DeviceAuthorization;
+  credential?: AiModelOAuthCredential;
+  abort: AbortController;
+  waitPromise?: Promise<void>;
+};
+
+// Capability for one SuperGrok/xAI device-code attempt. Lives on the user DO so tokens never
+// cross to the client. Dispose (or abandon wait) cancels polling.
+@validateRpc()
+class AiProviderOAuthAttemptImpl extends RpcTarget implements AiProviderOAuthAttempt {
+  constructor(private user: UserDurableObject, private attemptId: string) {
+    super();
+  }
+
+  addModel(profile: AiChatAuthorInfo, config: AiModelConfig): Promise<void> {
+    return this.user.addModelFromAiOAuth(this.attemptId, profile, config);
+  }
+
+  [Symbol.dispose](): void {
+    this.user.cancelAiProviderOAuth(this.attemptId);
+  }
+}
+
 /** Durable Object that stores information about a user. */
 export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   private storage: UserStorage;
@@ -365,6 +413,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   private adminSettings: DurableObjectNamespace<AdminSettings>;
   // The deployment's feedback reports, which show the grant their reporter gives with one.
   private feedbackReports: DurableObjectNamespace<FeedbackReportsDurableObject>;
+  // In-memory live polls. Device codes (never tokens) also sit in pendingAiOAuth storage so
+  // wait()/addModel() can resume after hibernation. Drop expired rows on load.
+  #pendingAiOAuth = new Map<string, PendingAiOAuth>();
   #notificationSubscribers = new UserSubscriptions<NotificationSubscriber>(this.ctx);
   // The current minute of notification-service calls: when it began, and the calls made in it.
   #notificationCallWindowStart = -Infinity;
@@ -1793,6 +1844,113 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     this.storage.aiModels.put({profile, config: own});
   }
 
+  async beginAiProviderOAuth(provider: AiOAuthProvider): Promise<{
+    device: AiProviderOAuthDeviceCode;
+    attempt: AiProviderOAuthAttemptImpl;
+  }> {
+    if (provider !== "xai") {
+      throw new Error(`Unsupported AI OAuth provider: ${provider}`);
+    }
+    this.#sweepExpiredPendingAiOAuth();
+    const device = await requestXaiDeviceCode();
+    const attemptId = crypto.randomUUID();
+    this.#pendingAiOAuth.set(attemptId, {
+      provider,
+      device,
+      abort: new AbortController(),
+    });
+    this.storage.pendingAiOAuth.put({ id: attemptId, provider, device, createdAt: Date.now() });
+    return {
+      device: toDeviceCodeInfo(device),
+      attempt: new AiProviderOAuthAttemptImpl(this, attemptId),
+    };
+  }
+
+  #sweepExpiredPendingAiOAuth(): void {
+    const now = Date.now();
+    for (const row of this.storage.pendingAiOAuth.list()) {
+      if (now - row.createdAt >= row.device.expiresInSeconds * 1000) {
+        this.#pendingAiOAuth.delete(row.id);
+        this.storage.pendingAiOAuth.delete(row.id);
+      }
+    }
+  }
+
+  #loadPendingAiOAuth(attemptId: string): PendingAiOAuth | undefined {
+    const live = this.#pendingAiOAuth.get(attemptId);
+    if (live) return live;
+    const stored = this.storage.pendingAiOAuth.get(attemptId);
+    if (!stored) return undefined;
+    const ttlMs = stored.device.expiresInSeconds * 1000;
+    if (Date.now() - stored.createdAt >= ttlMs) {
+      this.storage.pendingAiOAuth.delete(attemptId);
+      return undefined;
+    }
+    const restored: PendingAiOAuth = {
+      provider: stored.provider,
+      device: stored.device,
+      abort: new AbortController(),
+    };
+    this.#pendingAiOAuth.set(attemptId, restored);
+    return restored;
+  }
+
+  async waitAiProviderOAuth(attemptId: string): Promise<void> {
+    const pending = this.#loadPendingAiOAuth(attemptId);
+    if (!pending) throw new Error("OAuth attempt is gone or was cancelled.");
+    if (pending.credential) return;
+    if (!pending.waitPromise) {
+      pending.waitPromise = pollXaiDeviceTokens(pending.device, pending.abort.signal)
+        .then((credential) => {
+          pending.credential = credential;
+        });
+    }
+    await pending.waitPromise;
+  }
+
+  async addModelFromAiOAuth(
+    attemptId: string, profile: AiChatAuthorInfo, config: AiModelConfig,
+  ): Promise<void> {
+    await this.waitAiProviderOAuth(attemptId);
+    const pending = this.#loadPendingAiOAuth(attemptId);
+    if (!pending?.credential) throw new Error("OAuth attempt is gone or was cancelled.");
+    if (config.oauth) {
+      throw new Error(
+        "OAuth tokens cannot be supplied by the client. Sign in with the provider attempt instead.");
+    }
+    if (config.provider !== pending.provider) {
+      throw new Error(
+        `OAuth provider mismatch: signed in with "${pending.provider}", adding "${config.provider}".`);
+    }
+    let models = await getGatewayModels(this.env);
+    if (models?.get(profile.id)) {
+      throw new Error(`A model with ID "${profile.id}" already exists.`);
+    }
+    for (let limit of [config.contextWindow, config.outputLimit]) {
+      if (limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) {
+        throw new Error("Token limits must be positive integers.");
+      }
+    }
+    let {reasoning: _r, compactionInputBudget: _c, behavesLike: _b, capabilities: _cap,
+        autoRouterPool: _pool, ...own} = config;
+    profile.type = "agent";
+    this.storage.aiModels.put({
+      profile,
+      config: { ...own, apiToken: "", oauth: pending.credential },
+    });
+    this.#pendingAiOAuth.delete(attemptId);
+    this.storage.pendingAiOAuth.delete(attemptId);
+  }
+
+  cancelAiProviderOAuth(attemptId: string): void {
+    const pending = this.#pendingAiOAuth.get(attemptId);
+    if (pending) {
+      pending.abort.abort();
+      this.#pendingAiOAuth.delete(attemptId);
+    }
+    this.storage.pendingAiOAuth.delete(attemptId);
+  }
+
   async deleteModel(id: string): Promise<void> {
     // In AI Gateway mode, don't allow deleting the gateway's own models, whatever their mode.
     let model = (await getGatewayModels(this.env))?.get(id);
@@ -1928,8 +2086,8 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
              resetAt: nextUtcMidnightIso() };
   }
 
-  /** DO NOT MAKE PUBLIC -- returns API keys. Pure read: call sites replay it across DO resets
-   * via retryOnDoReset, so it must stay free of writes and side effects. */
+  /** DO NOT MAKE PUBLIC -- returns API keys / OAuth tokens. Pure read except for refreshing
+   * expiring OAuth tokens: call sites replay it across DO resets via retryOnDoReset. */
   async getChatContext(modelId: string | null): Promise<UserChatContext> {
     let models = await getGatewayModels(this.env);
     let result: UserChatContext = {
@@ -1945,6 +2103,7 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         if (stored) models?.refuseUserModel(stored.profile.name);
         throw new Error(`No such model: ${modelId}`);
       }
+      result.aiModel = await this.#withFreshOAuth(result.aiModel);
     }
 
     // Resolve the quick model (used for lightweight tasks like title generation): the user's
@@ -1954,8 +2113,36 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     if (fallbackQuick && models?.isDisabled(fallbackQuick.model)) {
       fallbackQuick = undefined;
     }
-    result.quickModel = this.#chosenQuickModel(models)?.config ?? fallbackQuick;
+    let chosenQuick = this.#chosenQuickModel(models);
+    if (chosenQuick) {
+      chosenQuick = await this.#withFreshOAuth(chosenQuick);
+    }
+    result.quickModel = chosenQuick?.config ?? fallbackQuick;
     return result;
+  }
+
+  // Refresh subscription OAuth tokens on the stored model record when near expiry, then return
+  // the (possibly updated) record. No-op for API-key models.
+  async #withFreshOAuth(record: UserAiModelRecord): Promise<UserAiModelRecord> {
+    const oauth = record.config.oauth;
+    if (!oauth) return record;
+    try {
+      const refreshed = await refreshAiModelOAuthIfNeeded(record.config.provider, oauth);
+      if (refreshed === oauth) return record;
+      const updated: UserAiModelRecord = {
+        profile: record.profile,
+        config: { ...record.config, oauth: refreshed, apiToken: "" },
+      };
+      this.storage.aiModels.put(updated);
+      return updated;
+    } catch (error) {
+      // Surface a clear re-auth message rather than a cryptic provider 401 mid-turn.
+      throw new Error(
+        `Failed to refresh ${record.config.provider} subscription credentials for model ` +
+        `"${record.profile.name}". Re-add the model and sign in again.`,
+        { cause: error },
+      );
+    }
   }
 
   /**

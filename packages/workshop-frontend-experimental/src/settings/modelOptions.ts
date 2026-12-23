@@ -18,6 +18,7 @@ const REASONING: Partial<Record<AiModelProvider, readonly ReasoningLevel[]>> = {
   anthropic: ['off', 'low', 'medium', 'high', 'max'],
   openai: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   google: ['off', 'low', 'medium', 'high'],
+  xai: ['low', 'medium', 'high', 'xhigh'],
 }
 
 const NOTHING_KNOWN: ModelOptions = { reasoningLevels: [] }

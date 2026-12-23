@@ -23,13 +23,16 @@ import {
 } from "@earendil-works/pi-ai/providers/cloudflare-workers-ai.models";
 import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
 import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
+import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
+import { refreshAiModelOAuthIfNeeded } from "./ai-provider-oauth.js";
 import { ApprovalQueue, Gatekeeper, ResourceDescription, stripTrailingSlashes } from '@gadgets/workshop-shared/gatekeeper';
 import { LanguageModelBinding } from "./ai-model-binding";
 import AI_MODEL_BINDING_TYPES from "./ai-model-binding.txt";
 import { DecisionAnswer, DecisionModelBinding, DecisionRequest } from "./decision-model-binding";
 import DECISION_MODEL_BINDING_TYPES from "./decision-model-binding.txt";
 import {
-  AiChatAuthorInfo, AiModelConfig, AiModelProvider, BuiltInReasoning, GatewayModelCapabilities,
+  AiChatAuthorInfo, AiModelConfig, AiModelProvider, AiReasoningCapabilities, AiReasoningEffort,
+  BuiltInReasoning, GatewayModelCapabilities,
   REASONING_LEVELS, ReasoningLevel, SUGGESTED_MODELS, WORKERS_AI_OUTPUT_LIMIT,
 } from "@gadgets/workshop-shared/api";
 import { traceChat } from "./agent-tracing.js";
@@ -205,7 +208,27 @@ const CATALOGS: Partial<Record<AiModelProvider, Record<string, Model<Api>>>> = {
   openai: OPENAI_MODELS,
   google: GOOGLE_MODELS,
   cloudflare: CLOUDFLARE_WORKERS_AI_MODELS,
+  xai: XAI_MODELS,
 };
+
+function selectableReasoningEfforts(model: Model<Api>): AiReasoningEffort[] {
+  // These are the adapters for which direct/BYOK configs expose selectable effort today.
+  if (model.api !== "openai-responses" || !model.reasoning) return [];
+  const levels: AiReasoningEffort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+  // Match pi's catalog semantics: null disables a level; xhigh/max require explicit support.
+  // Its generic "off" level is named "none" on the Responses wire protocol.
+  return levels.filter(level => {
+    const mapped = model.thinkingLevelMap?.[level === "none" ? "off" : level];
+    return mapped !== null && (!(level === "xhigh" || level === "max") || mapped !== undefined);
+  });
+}
+
+/** Public, credential-free capability metadata from the same catalog used for inference. */
+export function getAiReasoningCapabilities(): AiReasoningCapabilities {
+  return Object.fromEntries(Object.entries({ openai: OPENAI_MODELS, xai: XAI_MODELS })
+    .map(([provider, models]) => [provider, Object.fromEntries(Object.values(models)
+      .map(model => [model.id, selectableReasoningEfforts(model)]))]));
+}
 
 // Consult pi's builtin catalog for cost/compat metadata of a known model id. Unknown models are
 // fine (synthesized with zero cost).
@@ -224,7 +247,7 @@ export function isRuntimeModel(provider: AiModelProvider, modelId: string): bool
 // the runtime flags alone, so that the name, cost and limits stay the model's own, and one made
 // of stated capabilities supplies only what they state.
 type CatalogEntry = Pick<Model<Api>, "id"> & Partial<Pick<Model<Api>,
-    "compat" | "thinkingLevelMap" | "reasoning" | "input" | "name" | "cost" | "contextWindow" |
+    "api" | "compat" | "thinkingLevelMap" | "reasoning" | "input" | "name" | "cost" | "contextWindow" |
     "maxTokens">>;
 
 // pi's entry for a gateway model: its own or, while pi has none, the flags of the model its
@@ -842,6 +865,12 @@ function toWellFormedJson(value: unknown): unknown {
 export function getModel(env: Cloudflare.Env, config: AiModelConfig,
                          initiator: AiChatAuthorInfo,
                          options: ModelRoutingOptions = {}): ModelHandle {
+  // Subscription OAuth (SuperGrok, etc.) always hits the provider directly with the user's
+  // access token — never AI Gateway provider keys or BYOK unified billing.
+  if (config.oauth) {
+    return getModelDirect(config, options.sessionAffinity);
+  }
+
   // BYOK: a connected user's own Cloudflare account pays for everything (all providers, including
   // Workers AI), routed through the user's own AI Gateway with unified billing. Honored regardless
   // of whether a platform AI Gateway is configured, so connected users are always billed correctly.
@@ -859,6 +888,26 @@ export function getModel(env: Cloudflare.Env, config: AiModelConfig,
   }
 
   return getModelDirect(config, options.sessionAffinity);
+}
+
+// Bearer credential for a model: OAuth access token wins over a static API key.
+function resolveApiCredential(config: AiModelConfig): string {
+  return config.oauth?.access || config.apiToken;
+}
+
+// Resolve user-configured `reasoningEffort` for direct / OAuth models (ignoring gateway-only
+// `config.reasoning`), validating against the catalog so unsupported efforts never silently
+// downgrade, then falling back to the suggested-model default (e.g. Grok 4.5+ -> high).
+function resolveDirectReasoningLevel(config: AiModelConfig): ReasoningLevel | undefined {
+  const catalog = catalogModel(config.provider, config.model);
+  if (config.reasoningEffort && catalog?.api === "openai-responses"
+      && !selectableReasoningEfforts(catalog).includes(config.reasoningEffort)) {
+    throw new Error(`Reasoning effort "${config.reasoningEffort}" is not supported by ${config.model}.`);
+  }
+  const effort = config.reasoningEffort
+      ?? SUGGESTED_MODELS[config.provider]?.[config.model]?.reasoningEffort;
+  if (!effort) return undefined;
+  return effort === "none" ? "off" : effort;
 }
 
 // Route inference through the user's own account (unified billing) via their account's default AI
@@ -1020,6 +1069,8 @@ function directAuth(config: AiModelConfig, keyHeader: string): Pick<HandleArgs, 
 function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelHandle {
   const catalog = catalogModel(config.provider, config.model);
   const window = modelTokenWindow(config, catalog);
+  const apiKey = resolveApiCredential(config);
+  const reasoning = resolveDirectReasoningLevel(config);
   switch (config.provider) {
     case "anthropic":
       return makeHandle({
@@ -1039,6 +1090,7 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         },
         ...directAuth(config, "x-api-key"),
         sessionAffinity,
+        reasoning,
       });
     case "cloudflare": {
       // Workers AI is fetch-only (no Workers-binding transport), so outside AI Gateway mode it's
@@ -1057,9 +1109,10 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
           ...window,
           compat: workersAiCompat(catalog),
         },
-        apiKey: config.apiToken,
+        apiKey,
         headers: config.extraHeaders,
         sessionAffinity,
+        reasoning,
       });
     }
     case "google":
@@ -1078,9 +1131,10 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         },
         // Not directAuth: pi's Google API requires a key, and @google/genai adds `x-goog-api-key`
         // with no way to suppress it (an extra header of that name replaces it, though).
-        apiKey: config.apiToken,
+        apiKey,
         headers: config.extraHeaders,
         sessionAffinity,
+        reasoning,
       });
     case "ollama":
       // `apiUrl` is the Ollama server base; its OpenAI-compat endpoint lives under /v1. Accept
@@ -1127,6 +1181,7 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         },
         ...directAuth(config, "Authorization"),
         sessionAffinity,
+        reasoning,
       });
     case "openai":
       return makeHandle({
@@ -1145,7 +1200,36 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
         },
         ...directAuth(config, "Authorization"),
         sessionAffinity,
+        reasoning,
       });
+    case "xai": {
+      // SuperGrok OAuth and xAI API keys both authenticate as a bearer token against api.x.ai.
+      // grok-4.3+ use the Responses API; older catalog entries use Completions.
+      if (!apiKey) {
+        throw new Error(
+            "This xAI model has no credentials. Sign in with SuperGrok or add an xAI API key.");
+      }
+      const api = catalog?.api === "openai-responses" ? "openai-responses" : "openai-completions";
+      return makeHandle({
+        model: {
+          id: config.model,
+          name: catalog?.name ?? config.model,
+          api,
+          provider: "xai",
+          baseUrl: config.apiUrl ?? "https://api.x.ai/v1",
+          reasoning: catalog?.reasoning ?? true,
+          input: catalog?.input ?? ["text", "image"],
+          cost: catalog?.cost ?? ZERO_COST,
+          ...window,
+          thinkingLevelMap: catalog?.thinkingLevelMap,
+          compat: catalog?.compat,
+        },
+        apiKey,
+        headers: config.extraHeaders,
+        sessionAffinity,
+        reasoning,
+      });
+    }
     case "cloudflare-auto-router":
       throw new Error("The Auto Router model runs only through an AI Gateway.");
     default:
@@ -1295,6 +1379,12 @@ export class LanguageModelGatekeeper
     // A binding makes one-shot calls, which ask for no reasoning level. Without the level it was
     // minted with, its model is described as one with none set, whatever the admin has set since.
     let { reasoning, ...config } = await bindingConfig(this.env, this.ctx.props);
+    if (config.oauth) {
+      const oauth = await refreshAiModelOAuthIfNeeded(config.provider, config.oauth);
+      if (oauth !== config.oauth) {
+        config = { ...config, oauth, apiToken: "" };
+      }
+    }
     let model = getModel(this.env, config, this.ctx.props.initiator, {
       metadata: this.ctx.props.metadata,
     });

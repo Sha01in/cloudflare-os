@@ -6,12 +6,13 @@
 
 import { createTypedStorage, collection } from "@gadgets/typed-storage";
 import type {
-  AdminAccessGrant, AiChatAuthorInfo, AiModelConfig, BlueprintMetadata, BlueprintOutput, BlueprintUnpublishedChanges, BoundHookInfo, GadgetLook,
+  AdminAccessGrant, AiChatAuthorInfo, AiModelConfig, AiOAuthProvider, BlueprintMetadata, BlueprintOutput, BlueprintUnpublishedChanges, BoundHookInfo, GadgetLook,
   WorkspaceMetadata, WorkpieceId, UserNotification, ChatTimelineHead, WorkspaceSummary, UserPreferences,
 } from "@gadgets/workshop-shared/api";
 import { chatKey } from "./overseer-storage.js";
 import type { AccountDescription, GatekeeperUser } from "@gadgets/workshop-shared/gatekeeper";
 import type { DeviceSessionHandoff } from "../auth/device-session-handoff.js";
+import type { DeviceAuthorization } from "../ai-provider-oauth.js";
 
 export type ConnectedAccountRecord = {
   id: number;
@@ -74,6 +75,13 @@ export type UserAiModelRecord = {
   profile: AiChatAuthorInfo;
   config: AiModelConfig;
 }
+
+export type StoredPendingAiOAuth = {
+  id: string;
+  provider: AiOAuthProvider;
+  device: DeviceAuthorization;
+  createdAt: number;
+};
 
 export type LoginSessionRecord = {
   tokenId: string,  // sha256 hash of token, hex-formatted
@@ -311,6 +319,11 @@ export function makeUserStorage(storage: DurableObjectStorage) {
       }),
       pendingUserSelections: collection<PendingGatekeeperUserSelection>()({
         primaryKey: "ticketHash",
+      }),
+      // Device-code OAuth attempts that have begun but not yet completed. Survives DO hibernation
+      // between beginAiProviderOAuth() returning and wait() arriving. Tokens are never stored here.
+      pendingAiOAuth: collection<StoredPendingAiOAuth>()({
+        primaryKey: "id",
       }),
       blueprints: collection<BlueprintUserRecord>()({
         primaryKey: "id",

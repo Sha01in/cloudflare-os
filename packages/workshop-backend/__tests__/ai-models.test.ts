@@ -13,7 +13,8 @@ import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG, type AdminConfig } from "../src/storage-schema/admin-settings-storage.js";
 import { zeroUsage } from "../src/ai-invoke.js";
 import {
-  DecisionModelGatekeeper, gatewayBuiltInReasoning, gatewayReasoningLevels, getDecisionModel,
+  DecisionModelGatekeeper, gatewayBuiltInReasoning, gatewayReasoningLevels,
+  getAiReasoningCapabilities, getDecisionModel,
   getModel, isRuntimeModel, LanguageModelGatekeeper, type ModelHandle,
 } from "../src/ai-models.js";
 
@@ -1189,6 +1190,11 @@ describe("gateway model reasoning levels", () => {
     ["cloudflare", "@cf/cloudflare/clef", null],
     ["cloudflare", "@cf/cloudflare/clef-flash", null],
     ["cloudflare-auto-router", "cloudflare/auto", null],
+    ["xai", "grok-4.7", null],
+    ["xai", "grok-4.6", null],
+    ["xai", "grok-4.5", null],
+    ["xai", "grok-4.3", null],
+    ["xai", "grok-build-0.1", null],
   ];
   it.each(BUILT_IN)("says what %s model %s is asked for while no level is set",
       (provider, model, builtIn) => {
@@ -2375,4 +2381,108 @@ describe("getDecisionModel routing", () => {
       });
     });
   });
+});
+
+describe("SuperGrok OAuth and model-specific reasoning capabilities", () => {
+  beforeEach(() => {
+    capturedRequests.length = 0;
+  });
+
+  it("uses the inference catalog's distinct Grok and OpenAI levels", () => {
+    const capabilities = getAiReasoningCapabilities();
+    expect(capabilities.xai?.["grok-4.7"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(capabilities.xai?.["grok-4.6"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(capabilities.xai?.["grok-4.5"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(capabilities.xai?.["grok-4.3"]).toEqual(["none", "low", "medium", "high", "xhigh"]);
+    expect(capabilities.openai?.["gpt-5.6-sol"]).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+    expect(capabilities.openai?.["gpt-4o"]).toEqual([]);
+    expect(capabilities.xai?.["unknown-model"]).toBeUndefined();
+    expect(capabilities.anthropic).toBeUndefined();
+    expect(capabilities.google).toBeUndefined();
+  });
+
+  it("rejects unsupported effort instead of silently downgrading it", () => {
+    expect(() => getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "xai", model: "grok-4.7", apiToken: "test-key", reasoningEffort: "max",
+    }, INITIATOR)).toThrow('Reasoning effort "max" is not supported by grok-4.7');
+  });
+
+  it("routes SuperGrok OAuth models directly to xAI with the access token", async () => {
+    // Subscription OAuth always bypasses AI Gateway even when the platform gateway is configured.
+    const handle = getModel(env(), {
+      provider: "xai",
+      model: "grok-4.5",
+      apiToken: "",
+      oauth: {
+        access: "xai-access-token",
+        refresh: "xai-refresh-token",
+        expires: Date.now() + 60_000,
+      },
+      reasoningEffort: "high",
+    }, INITIATOR);
+
+    expect(handle.model.api).toBe("openai-responses");
+    expect(handle.model.provider).toBe("xai");
+    expect(handle.model.baseUrl).toBe("https://api.x.ai/v1");
+    expect(handle.aiGatewayLogRoute).toBeUndefined();
+
+    const request = await captureRequest(handle);
+    expect(request.url).toContain("https://api.x.ai/v1/");
+    expect(request.headers.get("authorization")).toBe("Bearer xai-access-token");
+    expect(request.headers.get("cf-aig-authorization")).toBeNull();
+    const body = JSON.parse(request.body) as { reasoning?: { effort?: string } };
+    expect(body.reasoning?.effort).toBe("high");
+  }, 15000);
+
+  it.each(["grok-4.6", "grok-4.7"])("routes %s SuperGrok OAuth through Responses with high effort by default", async model => {
+    const handle = getModel(env(), {
+      provider: "xai",
+      model,
+      apiToken: "",
+      oauth: {
+        access: "xai-access-token",
+        refresh: "xai-refresh-token",
+        expires: Date.now() + 60_000,
+      },
+    }, INITIATOR);
+
+    expect(handle.model.id).toBe(model);
+    expect(handle.model.contextWindow).toBe(500000);
+    expect(handle.model.maxTokens).toBe(128000);
+    expect(handle.model.api).toBe("openai-responses");
+    expect(handle.model.baseUrl).toBe("https://api.x.ai/v1");
+
+    const request = await captureRequest(handle);
+    expect(request.headers.get("authorization")).toBe("Bearer xai-access-token");
+    const body = JSON.parse(request.body) as { model: string, reasoning?: { effort?: string } };
+    expect(body.model).toBe(model);
+    expect(body.reasoning?.effort).toBe("high");
+  }, 15000);
+
+  it.each(["grok-4.6", "grok-4.7"].flatMap(model =>
+    (["oauth", "api-key"] as const).map(mode => ({ model, mode }))
+  ))("sends $model xhigh unchanged via $mode", async ({ model, mode }) => {
+    const handle = getModel(env({
+      CF_AI_GATEWAY: mode === "api-key" ? undefined : "platform-gateway",
+      CF_AI_GATEWAY_PROVIDERS: "anthropic,openai",
+    }), {
+      provider: "xai", model, apiToken: mode === "oauth" ? "" : "test-key",
+      ...(mode === "oauth" ? {
+        oauth: { access: "test-access", refresh: "test-refresh", expires: Date.now() + 60_000 },
+      } : {}),
+      reasoningEffort: "xhigh",
+    }, INITIATOR);
+    const request = await captureRequest(handle);
+    expect(handle.model.api).toBe("openai-responses");
+    expect(new URL(request.url).pathname).toMatch(/\/responses$/);
+    expect(JSON.parse(request.body)).toMatchObject({ model, reasoning: { effort: "xhigh" } });
+  }, 15000);
+
+  it("sends none only for a model whose catalog permits disabling reasoning", async () => {
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "openai", model: "gpt-5.6-sol", apiToken: "test-key", reasoningEffort: "none",
+    }, INITIATOR);
+    const request = await captureRequest(handle);
+    expect(JSON.parse(request.body).reasoning.effort).toBe("none");
+  }, 15000);
 });
