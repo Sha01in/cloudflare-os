@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { RpcStub } from 'capnweb'
 import { PublicApi, AuthVendorInfo } from '@gadgets/workshop-shared/api'
 import { Button, Banner } from '@cloudflare/kumo'
-import { openDisownedPopup, uniquePopupName } from '../../connectHandoff'
+import { openDisownedPopup, reserveDisownedPopup, uniquePopupName } from '../../connectHandoff'
 import type { AuthPopup } from '../../features/native-app/authPopup'
 import { nativeApp } from '../../features/native-app/nativeApp'
 
@@ -48,6 +48,7 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
   // the component unmounts mid-login (e.g. the user navigates away) and when a new attempt starts,
   // so at most one attempt is ever polling.
   const attemptRef = useRef<(() => Promise<boolean>) | null>(null)
+  const openingRef = useRef<Window | null>(null)
   const mountedRef = useRef(true)
   useEffect(() => {
     // Re-assert on (re)mount: under StrictMode the effect runs mount→cleanup→mount, and the cleanup
@@ -57,6 +58,8 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      openingRef.current?.close()
+      openingRef.current = null
       void attemptRef.current?.()
       attemptRef.current = null
     }
@@ -64,25 +67,32 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
 
   if (vendors.length === 0) return null
 
-  const start = async (vendorId: string) => {
+  const start = async (vendorId: string, userGesture: boolean) => {
     // Disable the buttons at once, then let the previous attempt finish a receive() it may have in
     // flight: if that call releases the token, the previous attempt completes the login and this
     // one has nothing to do.
     setPending(vendorId)
-    const previousReceived = await attemptRef.current?.()
-    if (!mountedRef.current || previousReceived) return
-    setError(null)
-    setPending(vendorId)
+    let reserved: Window | undefined
     try {
+      // Safari can drop the click's transient activation across either await. Only a real
+      // click gives us activation to use, and native sign-in uses the system browser.
+      const name = uniquePopupName('gatekeeper-login')
+      if (userGesture && !nativeApp()?.authentication) {
+        reserved = reserveDisownedPopup(name)
+        openingRef.current = reserved
+      }
+      const previousReceived = await attemptRef.current?.()
+      if (!mountedRef.current || previousReceived) return
+      setError(null)
+      setPending(vendorId)
       const { url, nonce, attempt } = await rpcStub.startGatekeeperLogin(vendorId)
       // `attempt` is the capability to receive the session token.
       const dispose = () => {
         try { (attempt as unknown as Disposable)[Symbol.dispose]() } catch { /* already disposed */ }
       }
-      if (!mountedRef.current) {
-        // Unmounted while the RPC was in flight: the cleanup above has already run, so nothing may
-        // be opened or registered now.
+      if (!mountedRef.current || reserved?.closed) {
         dispose()
+        if (mountedRef.current) setPending(null)
         return
       }
       // Disowned like connect popups: sign-in providers are admin-allowlisted, but the popup
@@ -90,8 +100,9 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
       // nonce rides along in the popup's own storage for the handoff page to present.
       let popup: AuthPopup
       try {
-        popup = openDisownedPopup(url, uniquePopupName('gatekeeper-login'), { kind: 'login', nonce },
+        popup = openDisownedPopup(url, reserved ?? name, { kind: 'login', nonce },
           ticket => rpcStub.confirmLogin(ticket, nonce))
+        openingRef.current = null
       } catch (err) {
         dispose()
         throw err
@@ -150,6 +161,11 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
       if (err === CANCELLED || !mountedRef.current) return
       setError(err instanceof Error ? err.message : 'Could not sign in')
       setPending(null)
+    } finally {
+      if (reserved && openingRef.current === reserved) {
+        reserved.close()
+        openingRef.current = null
+      }
     }
   }
 
@@ -165,7 +181,7 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
         <Button
           key={vendor.vendorId}
           variant="secondary"
-          onClick={() => start(vendor.vendorId)}
+          onClick={event => start(vendor.vendorId, event.isTrusted)}
           loading={pending === vendor.vendorId}
           disabled={pending !== null}
           className="w-full justify-center"
