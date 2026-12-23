@@ -67,17 +67,16 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
 
   if (vendors.length === 0) return null
 
-  const start = async (vendorId: string, userGesture: boolean) => {
+  const start = async (vendorId: string) => {
     // Disable the buttons at once, then let the previous attempt finish a receive() it may have in
     // flight: if that call releases the token, the previous attempt completes the login and this
     // one has nothing to do.
     setPending(vendorId)
     let reserved: Window | undefined
     try {
-      // Safari can drop the click's transient activation across either await. Only a real
-      // click gives us activation to use, and native sign-in uses the system browser.
+      // Safari can drop the click's transient activation across either await.
       const name = uniquePopupName('gatekeeper-login')
-      if (userGesture && !nativeApp()?.authentication) {
+      if (!nativeApp()?.authentication) {
         reserved = reserveDisownedPopup(name)
         openingRef.current = reserved
       }
@@ -181,7 +180,7 @@ export default function OAuthButtons({ rpcStub, vendors, onSuccess }: OAuthButto
         <Button
           key={vendor.vendorId}
           variant="secondary"
-          onClick={event => start(vendor.vendorId, event.isTrusted)}
+          onClick={() => start(vendor.vendorId)}
           loading={pending === vendor.vendorId}
           disabled={pending !== null}
           className="w-full justify-center"

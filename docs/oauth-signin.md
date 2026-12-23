@@ -34,13 +34,14 @@ what persists a usable connected account. `GatekeeperVendor.connectAccount` take
 
 ## Sign-in flow
 
-1. The client calls `PublicApi.startGatekeeperLogin(vendorId)`. The backend mints a per-flow
+1. During the click, the browser client opens a blank pop-up and clears its opener.
+   The client then calls `PublicApi.startGatekeeperLogin(vendorId)`. The backend mints a per-flow
    nonce, creates a short-lived `PendingLogin` DO named by the nonce's hash, hands the gatekeeper a
    `LoginConnectCallbackImpl`, and returns the gatekeeper's OAuth `url`, the `nonce`, and an
    `attempt` stub (a capability wrapping the `PendingLogin` DO — no login id is exposed to the
    client). The handoff that follows is the same one every connect flow uses; see
    [connect-handoff.md](connect-handoff.md).
-2. The client opens `url` as a disowned pop-up, writing the nonce into the pop-up's own
+2. The client writes the nonce into the reserved pop-up's own
    sessionStorage before navigating it (`openDisownedPopup` in `connectHandoff.ts`). No page in the
    flow ever holds `window.opener`.
 3. When the gatekeeper finishes, it calls `complete(user)`. The callback reads
