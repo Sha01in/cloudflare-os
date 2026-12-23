@@ -5,6 +5,7 @@ declare namespace Cloudflare {
     BASE_URL?: string;
     MCP_ALLOW_INSECURE?: string;
     MCP_CLIENT_NAME?: string;
+    MCP_CURATED_SERVERS?: string;
   }
 
   interface GlobalProps {

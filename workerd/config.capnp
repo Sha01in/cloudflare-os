@@ -425,7 +425,8 @@ const config :Workerd.Config = (
         compatibilityFlags = ["allow_irrevocable_stub_storage", "global_fetch_strictly_public"],
         bindings = [
           (name = "BASE_URL", fromEnvironment = "GATEKEEPER_MCP_BASE_URL"),
-          (name = "MCP_ALLOW_INSECURE", text = "false")
+          (name = "MCP_ALLOW_INSECURE", text = "false"),
+          (name = "MCP_CURATED_SERVERS", fromEnvironment = "MCP_CURATED_SERVERS")
         ],
         durableObjectNamespaces = [
           (className = "McpAccount",

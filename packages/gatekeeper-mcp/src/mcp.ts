@@ -64,7 +64,7 @@ import {
   mcpGatekeeperUserContext,
   type McpGatekeeperUserProps,
 } from "@gadgets/mcp-shared/user";
-import { connectFormHtml } from "./connect-form.js";
+import { connectFormHtml, parseCuratedMcpServers } from "./connect-form.js";
 import { serverIdFromEndpoint } from "./server-id.js";
 import { assertOwnServerSubresources, serverSubresourceId } from "./server-subresources.js";
 import { mcpResourceFor, mcpResources } from "./resources.js";
@@ -90,6 +90,10 @@ const MCP_AVATAR: AvatarImage = { url: MCP_LOGO_URL };
 
 function getBaseUrl(env: Env): string {
   return stripTrailingSlashes(env.BASE_URL ?? "http://localhost:8787/gatekeeper/mcp");
+}
+
+function getCuratedServers(env: Env) {
+  return parseCuratedMcpServers(env.MCP_CURATED_SERVERS, url => validateCustomEndpoint(env, url));
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +122,7 @@ export default {
           if (!(await account.isAwaitingSelection(initiationNonce))) {
             return htmlResponse(INVALID_LINK_HTML, 400);
           }
-          return htmlResponse(connectFormHtml(path));
+          return htmlResponse(connectFormHtml(path, undefined, getCuratedServers(env)));
         }
         let form: URLSearchParams;
         try {
@@ -147,7 +151,7 @@ async function continueConnect(
   if (endpointUrl !== null) {
     const validated = validateCustomEndpoint(env, endpointUrl);
     if (!validated.ok) {
-      return htmlResponse(connectFormHtml(formPath, validated.reason), 400);
+      return htmlResponse(connectFormHtml(formPath, validated.reason, getCuratedServers(env)), 400);
     }
     // `serverName` is a placeholder until the handshake reports the server's own name, and `auth` is
     // a guess that `beginConnect` corrects to `"none"` if the endpoint turns out to be public.
@@ -166,7 +170,7 @@ async function continueConnect(
   } catch (err) {
     logger.warn("connect failed", { event: "connect.failed", error: err });
     return htmlResponse(connectFormHtml(
-      formPath, err instanceof Error ? err.message : String(err)), 502);
+      formPath, err instanceof Error ? err.message : String(err), getCuratedServers(env)), 502);
   }
 
   if (outcome.kind === "invalid") return htmlResponse(INVALID_LINK_HTML, 400);
@@ -180,12 +184,16 @@ async function continueConnect(
 @validateRpc()
 export class GatekeeperVendor extends WorkerEntrypoint<Env> implements GatekeeperVendorIface {
   async describe(): Promise<VendorDescription> {
+    const curated = getCuratedServers(this.env);
+    const curatedNames = curated.map(item => item.name).join(", ");
     return {
       displayName: "MCP Server",
       url: "https://modelcontextprotocol.io",
       logo: MCP_AVATAR,
       color: "#1a1d21",
-      tagline: "Connect any Model Context Protocol server",
+      tagline: curatedNames
+        ? `Connect ${curatedNames} or any Model Context Protocol server`
+        : "Connect any Model Context Protocol server",
       description:
         "Connect a Model Context Protocol server and use its tools from a Gadget. Reads happen " +
         "straight away. Anything that writes waits for your approval.",

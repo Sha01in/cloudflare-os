@@ -307,6 +307,7 @@ function main(): void {
     SUPER_ADMINS: process.env.SUPER_ADMINS ?? "",
     AUTH_GATEKEEPERS: process.env.AUTH_GATEKEEPERS || "",
     DISABLE_PASSWORD_AUTH: process.env.DISABLE_PASSWORD_AUTH || "false",
+    MCP_CURATED_SERVERS: process.env.MCP_CURATED_SERVERS ?? "",
   };
 
   // Configure per-gatekeeper BASE_URL defaults under the public origin

@@ -151,7 +151,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
   const [loading, setLoading] = useState(false)
   const [selection, setSelection] = useState<SelectionType | null>(
     source && { type: 'custom', provider: source.config.provider })
-  const [selectValue, setSelectValue] = useState<string | undefined>(undefined)
+  const [selectValue, setSelectValue] = useState<string | null>(null)
 
   // Form fields (used for custom models). A null secret keeps the source's withheld value.
   const [modelId, setModelId] = useState(editing ? source!.config.model : '')
@@ -209,7 +209,7 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
     if (!visible) {
       disposeOauthAttempt()
       setSelection(null)
-      setSelectValue(undefined)
+      setSelectValue(null)
       setModelId('')
       setDisplayName('')
       setApiToken('')
