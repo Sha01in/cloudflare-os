@@ -33,11 +33,32 @@ export default {
       const obj = await env.R2.get('test-doc');
       if (!obj) return new Response('null');
       const text = await new Response(obj.body).text();
-      return new Response(JSON.stringify({ text, contentType: obj.httpMetadata?.contentType }));
+      const bufText = new TextDecoder().decode(await obj.arrayBuffer());
+      const helperText = await obj.text();
+      const shaHex = obj.checksums?.sha256
+        ? [...new Uint8Array(obj.checksums.sha256)].map(b => b.toString(16).padStart(2, '0')).join('')
+        : null;
+      return Response.json({
+        text,
+        bufText,
+        helperText,
+        shaHex,
+        etag: obj.etag,
+        contentType: obj.httpMetadata?.contentType,
+      });
     }
     if (url.pathname === '/r2-head') {
       const obj = await env.R2.head('test-doc');
-      return Response.json(obj ? { key: obj.key, size: obj.size, contentType: obj.httpMetadata?.contentType } : null);
+      const shaHex = obj?.checksums?.sha256
+        ? [...new Uint8Array(obj.checksums.sha256)].map(b => b.toString(16).padStart(2, '0')).join('')
+        : null;
+      return Response.json(obj ? {
+        key: obj.key,
+        size: obj.size,
+        shaHex,
+        etag: obj.etag,
+        contentType: obj.httpMetadata?.contentType,
+      } : null);
     }
     if (url.pathname === '/r2-list') {
       const prefix = url.searchParams.get('prefix') || undefined;
@@ -47,6 +68,21 @@ export default {
     if (url.pathname === '/ai-fetch') {
       const res = await env.AI.fetch('http://ai.invalid');
       return new Response(await res.text(), { status: res.status });
+    }
+    if (url.pathname === '/ai-websearch') {
+      try {
+        await env.AI.websearch({ query: 'test' });
+        return new Response('unexpected-success');
+      } catch (err) {
+        return new Response(err.message, { status: 501 });
+      }
+    }
+    if (url.pathname === '/ai-markdown-array') {
+      const out = await env.AI.toMarkdown([
+        { name: 'a.html', blob: new Blob(['<p>hi</p>'], { type: 'text/html' }) },
+        { name: 'b.bin', blob: new Blob(['x'], { type: 'application/octet-stream' }) },
+      ]);
+      return Response.json(out);
     }
     if (url.pathname === '/ai-gateway-log') {
       try {
@@ -210,14 +246,34 @@ test("platform-services KV/R2 persistence, head/list, restart preservation, rest
 
   const r2GetRes = await fetch(`${TEST_URL}/r2-get`);
   assert.equal(r2GetRes.status, 200);
-  const r2Data = (await r2GetRes.json()) as { text: string; contentType: string };
+  const r2Data = (await r2GetRes.json()) as {
+    text: string;
+    bufText: string;
+    helperText: string;
+    shaHex: string | null;
+    etag: string;
+    contentType: string;
+  };
   assert.equal(r2Data.text, "hello-workerd-r2-document");
+  assert.equal(r2Data.bufText, "hello-workerd-r2-document");
+  assert.equal(r2Data.helperText, "hello-workerd-r2-document");
+  assert.equal(r2Data.shaHex, r2Data.etag);
+  assert.match(r2Data.shaHex ?? "", /^[0-9a-f]{64}$/);
   assert.equal(r2Data.contentType, "text/plain");
 
   const r2HeadRes = await fetch(`${TEST_URL}/r2-head`);
-  assert.deepEqual(await r2HeadRes.json(), {
+  const r2Head = (await r2HeadRes.json()) as {
+    key: string;
+    size: number;
+    shaHex: string | null;
+    etag: string;
+    contentType: string;
+  };
+  assert.deepEqual(r2Head, {
     key: "test-doc",
     size: "hello-workerd-r2-document".length,
+    shaHex: r2Data.etag,
+    etag: r2Data.etag,
     contentType: "text/plain",
   });
 
@@ -227,11 +283,23 @@ test("platform-services KV/R2 persistence, head/list, restart preservation, rest
     truncated: false,
   });
 
-  // Unsupported Workers AI operations
+  // Unsupported Workers AI operations + array toMarkdown
   const aiFetchRes = await fetch(`${TEST_URL}/ai-fetch`, { method: "POST" });
   assert.equal(aiFetchRes.status, 501);
   const aiFetchText = await aiFetchRes.text();
   assert.match(aiFetchText, /Configure a BYOK model/);
+
+  const aiWebsearchRes = await fetch(`${TEST_URL}/ai-websearch`, { method: "POST" });
+  assert.equal(aiWebsearchRes.status, 501);
+  assert.match(await aiWebsearchRes.text(), /unavailable in standalone workerd/);
+
+  const aiMdRes = await fetch(`${TEST_URL}/ai-markdown-array`, { method: "POST" });
+  assert.equal(aiMdRes.status, 200);
+  const aiMd = (await aiMdRes.json()) as Array<{ name: string; format: string; data?: string }>;
+  assert.equal(aiMd.length, 2);
+  assert.equal(aiMd[0]?.format, "markdown");
+  assert.equal(aiMd[0]?.data, "<p>hi</p>");
+  assert.equal(aiMd[1]?.format, "error");
 
   const aiGatewayRes = await fetch(`${TEST_URL}/ai-gateway-log`, { method: "POST" });
   assert.equal(aiGatewayRes.status, 500);

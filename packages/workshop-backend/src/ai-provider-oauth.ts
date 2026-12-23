@@ -59,7 +59,8 @@ export function validateVerificationUri(raw: string): string {
   } catch {
     throw new Error("Untrusted verification URI in xAI OAuth response");
   }
-  if (url.protocol !== "https:" || !TRUSTED_XAI_VERIFICATION_HOSTS.has(url.hostname)) {
+  if (url.protocol !== "https:" || !TRUSTED_XAI_VERIFICATION_HOSTS.has(url.hostname)
+      || url.username !== "" || url.password !== "") {
     throw new Error("Untrusted verification URI in xAI OAuth response");
   }
   return url.href;
@@ -74,6 +75,7 @@ async function postForm(
   try {
     response = await fetch(url, {
       method: "POST",
+      redirect: "manual",
       headers: {
         Accept: "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
@@ -84,6 +86,10 @@ async function postForm(
   } catch (error) {
     if (signal?.aborted) throw new Error("Login cancelled", { cause: error });
     throw error;
+  }
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error(`xAI OAuth rejected redirect (HTTP ${response.status})`);
   }
 
   let body: JsonObject;
@@ -100,13 +106,10 @@ async function postForm(
 }
 
 function requestFailure(action: string, response: { status: number; body: JsonObject }): Error {
-  const error = typeof response.body.error === "string" ? response.body.error : undefined;
-  const description = typeof response.body.error_description === "string"
-    ? response.body.error_description
-    : undefined;
-  const detail = [error, description].filter(Boolean).join(": ");
+  const rawError = typeof response.body.error === "string" ? response.body.error.trim() : "";
+  const safeCode = /^[a-z0-9_.-]{1,64}$/i.test(rawError) ? rawError : "";
   return new Error(
-    `xAI OAuth ${action} failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}`,
+    `xAI OAuth ${action} failed (HTTP ${response.status})${safeCode ? `: ${safeCode}` : ""}`,
   );
 }
 
@@ -211,7 +214,7 @@ export async function pollXaiDeviceTokens(
     if (error === "slow_down") {
       const next = response.body.interval;
       if (typeof next === "number" && Number.isFinite(next) && next > 0) {
-        intervalMs = next * 1000;
+        intervalMs = Math.max(intervalMs + 5000, next * 1000);
       } else {
         intervalMs += 5000;
       }

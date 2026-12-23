@@ -28,11 +28,21 @@ wait_ready() {
   port=$(docker port "$container" 8787/tcp | sed 's/.*://')
   url="http://127.0.0.1:$port"
   attempts=0
-  until curl --fail --silent --max-time 2 "$url/healthz" >/dev/null; do
+  until [ "$(curl --fail --silent --max-time 2 "$url/healthz" 2>/dev/null || true)" = "ok" ]; do
     attempts=$((attempts + 1))
-    if [ "$attempts" -ge 30 ]; then echo 'Runtime did not become ready' >&2; return 1; fi
+    if [ "$attempts" -ge 30 ]; then echo 'Runtime did not become healthy (/healthz != ok)' >&2; return 1; fi
     sleep 1
   done
+  if [ "$(curl --fail --silent --max-time 5 "$url/readyz")" != "ok" ]; then
+    echo 'Readiness probe failed (/readyz != ok)' >&2
+    return 1
+  fi
+  curl --fail --silent --max-time 5 "$url/api/version" > "$scratch/version.json"
+  if ! grep -Eq '"assets":"[0-9a-f]+"' "$scratch/version.json"; then
+    echo 'Version endpoint missing hex assets id' >&2
+    cat "$scratch/version.json" >&2
+    return 1
+  fi
   curl --fail --silent --max-time 10 "$url/" > "$scratch/index.html"
   if ! grep -qi '<html' "$scratch/index.html"; then echo 'Frontend HTML missing' >&2; return 1; fi
 }
@@ -61,7 +71,10 @@ node "$repo_dir/deploy/k8s/verify-state.mjs" verify --url "$url" --record "$scra
 # The backup is a complete quiesced directory, including object payloads and facet metadata.
 docker stop --time 10 "$container" >/dev/null
 exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$container")
-if [ "$exit_code" = 137 ]; then echo 'Runtime needed SIGKILL during graceful stop' >&2; exit 1; fi
+if [ "$exit_code" != 0 ] && [ "$exit_code" != 143 ]; then
+  echo "Unexpected exit code during graceful stop: $exit_code" >&2
+  exit 1
+fi
 docker rm "$container" >/dev/null
 docker run --rm --user 1000:1000 --entrypoint /bin/sh \
   --mount "type=volume,source=$source_volume,target=/source,readonly" \

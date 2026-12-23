@@ -34,6 +34,20 @@ const config :Workerd.Config = (
         durableObjectStorage = (localDisk = "durable-object-storage")
       )),
 
+    (name = "ingress",
+      worker = (
+        modules = [
+          (name = "ingress.js", esModule = embed "ingress.js")
+        ],
+        compatibilityDate = "2026-09-04",
+        bindings = [
+          (name = "ROUTER", service = "router"),
+          (name = "URL_IDS",
+            service = (name = "platform-services", entrypoint = "KvNamespace",
+              props = (json = "{\"namespace\":\"url-ids\"}")))
+        ]
+      )),
+
     (name = "pdf-renderer",
       worker = (
         modules = Bundles.pdfRendererModules,
@@ -286,8 +300,7 @@ const config :Workerd.Config = (
         bindings = [
           (name = "BASE_URL", fromEnvironment = "GATEKEEPER_GITHUB_BASE_URL"),
           (name = "CLIENT_ID", fromEnvironment = "GITHUB_CLIENT_ID"),
-          (name = "CLIENT_SECRET", fromEnvironment = "GITHUB_CLIENT_SECRET"),
-          (name = "WEBHOOK_ORIGIN", fromEnvironment = "WEBHOOK_ORIGIN")
+          (name = "CLIENT_SECRET", fromEnvironment = "GITHUB_CLIENT_SECRET")
         ],
         durableObjectNamespaces = [
           (className = "UserAccount",
@@ -336,9 +349,7 @@ const config :Workerd.Config = (
           (name = "PDF_OCR", fromEnvironment = "PDF_OCR"),
           (name = "PDF_OCR_CALLS", fromEnvironment = "PDF_OCR_CALLS"),
           (name = "PDF_RENDERER",
-            service = (name = "pdf-renderer", entrypoint = "PdfRenderer")),
-          (name = "AI",
-            service = (name = "platform-services", entrypoint = "WorkersAi"))
+            service = (name = "pdf-renderer", entrypoint = "PdfRenderer"))
         ],
         durableObjectNamespaces = [
           (className = "UserAccount",
@@ -466,9 +477,7 @@ const config :Workerd.Config = (
           (name = "MICROSOFT_SHAREPOINT_ACCESS", fromEnvironment = "MICROSOFT_SHAREPOINT_ACCESS"),
           (name = "MICROSOFT_SHAREPOINT_SITES", fromEnvironment = "MICROSOFT_SHAREPOINT_SITES"),
           (name = "MICROSOFT_OUTLOOK_ACCESS", fromEnvironment = "MICROSOFT_OUTLOOK_ACCESS"),
-          (name = "MICROSOFT_CALENDAR_ACCESS", fromEnvironment = "MICROSOFT_CALENDAR_ACCESS"),
-          (name = "AI",
-            service = (name = "platform-services", entrypoint = "WorkersAi"))
+          (name = "MICROSOFT_CALENDAR_ACCESS", fromEnvironment = "MICROSOFT_CALENDAR_ACCESS")
         ],
         durableObjectNamespaces = [
           (className = "UserAccount",
@@ -675,6 +684,6 @@ const config :Workerd.Config = (
       ))
   ],
   sockets = [
-    (name = "http", address = "*:8787", http = (), service = "router")
+    (name = "http", address = "*:8787", http = (), service = "ingress")
   ]
 );

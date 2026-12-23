@@ -30,24 +30,6 @@ export function getWranglerPortFromBackendHost(backendHost: string): string | nu
 }
 
 /**
- * Origin a gatekeeper should advertise as BASE_URL. `--port` forces backendHost to
- * localhost, which would send OAuth callbacks to the user's laptop; when PUBLIC_BASE_URL
- * is set (e.g. a k8s tryout ingress), prefer that.
- */
-export function gatekeeperBaseUrl(
-  gatekeeperName: string,
-  backendHost: string,
-  publicBaseUrl?: string | null,
-): string {
-  const slug = gatekeeperName.startsWith("gatekeeper-")
-    ? gatekeeperName.slice("gatekeeper-".length)
-    : gatekeeperName;
-  const origin = (publicBaseUrl ?? "").trim().replace(/\/$/, "");
-  if (origin) return `${origin}/gatekeeper/${slug}`;
-  return `http://${backendHost}/gatekeeper/${slug}`;
-}
-
-/**
  * The local instance's admins, as the shell's `ADMINS` names them: comma-separated usernames,
  * trimmed, empty entries dropped. `["admin"]` when it is unset, blank or names nobody.
  */

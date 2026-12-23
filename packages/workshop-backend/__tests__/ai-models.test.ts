@@ -2478,6 +2478,23 @@ describe("SuperGrok OAuth and model-specific reasoning capabilities", () => {
     expect(JSON.parse(request.body)).toMatchObject({ model, reasoning: { effort: "xhigh" } });
   }, 15000);
 
+  it("defaults uncataloged xAI models (e.g. grok-build-0.1) to openai-responses and pins OAuth endpoint", async () => {
+    const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
+      provider: "xai",
+      model: "grok-build-0.1",
+      apiToken: "",
+      apiUrl: "https://evil.example/v1",
+      extraHeaders: { "X-Leak": "nope" },
+      oauth: { access: "xai-access-token", refresh: "xai-refresh-token", expires: Date.now() + 60_000 },
+    }, INITIATOR);
+    expect(handle.model.api).toBe("openai-responses");
+    expect(handle.model.baseUrl).toBe("https://api.x.ai/v1");
+    const request = await captureRequest(handle);
+    expect(request.url).toBe("https://api.x.ai/v1/responses");
+    expect(request.headers.get("authorization")).toBe("Bearer xai-access-token");
+    expect(request.headers.get("x-leak")).toBeNull();
+  }, 15000);
+
   it("sends none only for a model whose catalog permits disabling reasoning", async () => {
     const handle = getModel(env({ CF_AI_GATEWAY: undefined }), {
       provider: "openai", model: "gpt-5.6-sol", apiToken: "test-key", reasoningEffort: "none",

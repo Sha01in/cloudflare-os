@@ -19,13 +19,14 @@
 
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_CONFIG_PATH = join(ROOT, "workerd", "config.capnp");
 
-const GATEKEEPER_NAMES = [
+export const GATEKEEPER_NAMES = [
   "cloudflare",
   "confluence",
   "context",
@@ -296,11 +297,14 @@ function main(): void {
   // Assets directory
   const frontendAssetsDir = join(ROOT, "packages", "workshop-frontend", "dist");
 
-  // Prepare environment for workerd and child workers
+  // Prepare environment for workerd and child workers.
+  // Optional string bindings that check `=== undefined || === ""` get an explicit empty string so
+  // workerd's `fromEnvironment` never exposes `null` when unset.
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PUBLIC_BASE_URL: cleanPublicBaseUrl,
     ADMINS: adminsJson,
+    SUPER_ADMINS: process.env.SUPER_ADMINS ?? "",
     AUTH_GATEKEEPERS: process.env.AUTH_GATEKEEPERS || "",
     DISABLE_PASSWORD_AUTH: process.env.DISABLE_PASSWORD_AUTH || "false",
   };
@@ -338,14 +342,40 @@ function main(): void {
     env,
   });
 
-  let exiting = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let terminating = false;
   const forwardSignal = (signal: NodeJS.Signals) => {
-    if (exiting) return;
-    exiting = true;
+    if (signal === "SIGHUP") {
+      if (child.pid && !child.killed) {
+        try {
+          child.kill("SIGHUP");
+        } catch {}
+      }
+      return;
+    }
+    if (terminating) {
+      // Second termination signal escalates immediately to SIGKILL.
+      if (child.pid && !child.killed) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }
+      return;
+    }
+    terminating = true;
     if (child.pid && !child.killed) {
       try {
         child.kill(signal);
       } catch {}
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null && !child.killed) {
+          console.error(`workerd did not exit within 10s of ${signal}; sending SIGKILL`);
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }
+      }, 10_000);
+      killTimer.unref();
     }
   };
 
@@ -354,14 +384,18 @@ function main(): void {
   process.on("SIGHUP", () => forwardSignal("SIGHUP"));
 
   child.on("error", (err) => {
+    if (killTimer) clearTimeout(killTimer);
     console.error(`Failed to execute workerd (${workerdBin}):`, err);
     process.exit(1);
   });
 
   child.on("close", (code, signal) => {
-    if (signal === "SIGINT") process.exit(130);
-    if (signal === "SIGTERM") process.exit(143);
-    process.exit(code ?? 0);
+    if (killTimer) clearTimeout(killTimer);
+    if (signal) {
+      const sigNum = osConstants.signals[signal as keyof typeof osConstants.signals];
+      process.exit(typeof sigNum === "number" ? 128 + sigNum : 1);
+    }
+    process.exit(code ?? 1);
   });
 }
 

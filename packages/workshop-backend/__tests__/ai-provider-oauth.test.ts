@@ -29,9 +29,35 @@ describe("xAI OAuth helpers", () => {
       .toBe("https://accounts.x.ai/oauth2/device?user_code=ABCD");
   });
 
-  it("rejects https URIs that are not auth.x.ai", () => {
+  it("rejects https URIs with userinfo or untrusted hosts", () => {
     expect(() => validateVerificationUri("https://evil.example/phish"))
       .toThrow("Untrusted verification URI");
+    expect(() => validateVerificationUri("https://user@auth.x.ai/device"))
+      .toThrow("Untrusted verification URI");
+    expect(() => validateVerificationUri("https://user:pass@accounts.x.ai/device"))
+      .toThrow("Untrusted verification URI");
+  });
+
+  it("rejects redirects and sanitizes error descriptions on token refresh", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 302, headers: { Location: "https://evil.example" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(refreshXaiOAuth({
+      access: "stale",
+      refresh: "keep-me",
+      expires: 0,
+    })).rejects.toThrow(/rejected redirect/);
+    expect((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1]?.redirect).toBe("manual");
+
+    vi.stubGlobal("fetch", vi.fn(async () =>
+      Response.json({ error: "invalid_grant", error_description: "SECRET_INTERNAL_TRACE" }, { status: 400 }),
+    ));
+    const err = await refreshXaiOAuth({
+      access: "stale",
+      refresh: "dead",
+      expires: 0,
+    }).catch((e: unknown) => e as Error);
+    expect(err.message).toMatch(/token refresh failed.*invalid_grant/);
+    expect(err.message).not.toContain("SECRET_INTERNAL_TRACE");
   });
 
   it("prefers verification_uri_complete when present", () => {

@@ -138,6 +138,14 @@ export class KvNamespace extends WorkerEntrypoint {
   }
 }
 
+function hexToArrayBuffer(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes.buffer;
+}
+
 function r2Object(key, size, metadata) {
   return {
     key,
@@ -147,6 +155,7 @@ function r2Object(key, size, metadata) {
     uploaded: metadata.uploaded,
     httpMetadata: metadata.httpMetadata,
     customMetadata: metadata.customMetadata ?? {},
+    checksums: metadata.payloadHash ? { sha256: hexToArrayBuffer(metadata.payloadHash) } : {},
   };
 }
 
@@ -169,11 +178,19 @@ export class R2Bucket extends WorkerEntrypoint {
     const metadata = await metadataFor(this, namespace).get(key);
     if (metadata === null) return null;
 
-    const response = await getFile(this.env.DATA, dataUrl(namespace, key, metadata.payloadHash));
+    const url = dataUrl(namespace, key, metadata.payloadHash);
+    const response = await getFile(this.env.DATA, url);
+    const data = this.env.DATA;
+    const readArrayBuffer = async () => (await getFile(data, url)).arrayBuffer();
+    const readText = async () => (await getFile(data, url)).text();
     return {
       ...r2Object(key, metadata.size, metadata),
       body: response.body,
       bodyUsed: false,
+      arrayBuffer: readArrayBuffer,
+      bytes: async () => new Uint8Array(await readArrayBuffer()),
+      text: readText,
+      json: async () => JSON.parse(await readText()),
     };
   }
 
@@ -236,6 +253,20 @@ const TEXT_DOCUMENT_TYPES = new Set([
   "text/csv",
 ]);
 
+async function convertToMarkdownFile(file) {
+  const type = file.blob.type.split(";", 1)[0].toLowerCase();
+  if (!TEXT_DOCUMENT_TYPES.has(type)) {
+    return {
+      name: file.name,
+      format: "error",
+      error: `The local Workers AI fake cannot convert ${type || "this file type"}.`,
+    };
+  }
+  // HTML and XML are valid Markdown inline HTML. Keeping the source intact is deliberately
+  // lossless; operators can replace this entrypoint with a richer local converter later.
+  return { name: file.name, format: "markdown", data: await file.blob.text() };
+}
+
 /** Small Workers AI facade used when the native AI binding is unavailable. */
 export class WorkersAi extends WorkerEntrypoint {
   async fetch() {
@@ -245,17 +276,16 @@ export class WorkersAi extends WorkerEntrypoint {
     );
   }
 
-  async toMarkdown(file) {
-    const type = file.blob.type.split(";", 1)[0].toLowerCase();
-    if (!TEXT_DOCUMENT_TYPES.has(type)) {
-      return {
-        format: "error",
-        error: `The local Workers AI fake cannot convert ${type || "this file type"}.`,
-      };
-    }
-    // HTML and XML are valid Markdown inline HTML. Keeping the source intact is deliberately
-    // lossless; operators can replace this entrypoint with a richer local converter later.
-    return { format: "markdown", data: await file.blob.text() };
+  async toMarkdown(files) {
+    return Array.isArray(files)
+      ? Promise.all(files.map(convertToMarkdownFile))
+      : convertToMarkdownFile(files);
+  }
+
+  async websearch() {
+    throw new Error(
+      "Web Search requires Cloudflare Workers AI and is unavailable in standalone workerd.",
+    );
   }
 
   gateway() {
@@ -273,6 +303,7 @@ const CONTENT_TYPES = new Map([
   [".js", "text/javascript; charset=utf-8"],
   [".json", "application/json; charset=utf-8"],
   [".map", "application/json; charset=utf-8"],
+  [".mjs", "text/javascript; charset=utf-8"],
   [".png", "image/png"],
   [".svg", "image/svg+xml"],
   [".txt", "text/plain; charset=utf-8"],
@@ -289,6 +320,12 @@ function contentType(path) {
     ?? "application/octet-stream";
 }
 
+function isStaticAssetPath(path) {
+  if (path.startsWith("/assets/")) return true;
+  const lastSegment = path.slice(path.lastIndexOf("/") + 1);
+  return lastSegment.includes(".");
+}
+
 /** Static frontend service with MIME handling and SPA fallback. */
 export class StaticAssets extends WorkerEntrypoint {
   async fetch(request) {
@@ -302,6 +339,16 @@ export class StaticAssets extends WorkerEntrypoint {
       method: request.method,
     });
     if (response.status === 404) {
+      if (isStaticAssetPath(path)) {
+        return new Response("Not Found", {
+          status: 404,
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
       path = "/index.html";
       response = await this.env.ASSETS.fetch("http://assets.invalid/index.html", {
         method: request.method,
@@ -311,9 +358,9 @@ export class StaticAssets extends WorkerEntrypoint {
     const headers = new Headers(response.headers);
     headers.set("Content-Type", contentType(path));
     headers.set("X-Content-Type-Options", "nosniff");
-    headers.set("Cache-Control", path === "/index.html" || path === "/assets-build-id"
-      ? "no-cache"
-      : "public, max-age=31536000, immutable");
+    headers.set("Cache-Control", path.startsWith("/assets/")
+      ? "public, max-age=31536000, immutable"
+      : "no-cache");
     return new Response(response.body, { status: response.status, headers });
   }
 }

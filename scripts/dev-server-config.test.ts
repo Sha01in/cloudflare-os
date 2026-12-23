@@ -4,7 +4,6 @@ import { describe, it } from "node:test";
 import {
   devAdmins,
   devSuperAdmins,
-  gatekeeperBaseUrl,
   getDevServerConfig,
   getWranglerPortFromBackendHost,
 } from "./dev-server-config.ts";
@@ -110,28 +109,5 @@ describe("devSuperAdmins", () => {
 
   it("replaces the list with the usernames SUPER_ADMINS names", () => {
     assert.deepEqual(devSuperAdmins(" grace , ada"), ["grace", "ada"]);
-  });
-});
-
-describe("gatekeeperBaseUrl", () => {
-  it("uses http://backendHost/gatekeeper/<slug> when PUBLIC_BASE_URL is unset", () => {
-    assert.equal(
-        gatekeeperBaseUrl("gatekeeper-github", "localhost:8787", undefined),
-        "http://localhost:8787/gatekeeper/github");
-  });
-
-  it("derives from PUBLIC_BASE_URL when set, even if backendHost is localhost", () => {
-    assert.equal(
-        gatekeeperBaseUrl(
-            "gatekeeper-google",
-            "localhost:8787",
-            "https://cloudflare-os-nonprod-k8s.internal.conduit.inc"),
-        "https://cloudflare-os-nonprod-k8s.internal.conduit.inc/gatekeeper/google");
-  });
-
-  it("strips a trailing slash on PUBLIC_BASE_URL", () => {
-    assert.equal(
-        gatekeeperBaseUrl("gatekeeper-slack", "localhost:8787", "https://example.internal/"),
-        "https://example.internal/gatekeeper/slack");
   });
 });

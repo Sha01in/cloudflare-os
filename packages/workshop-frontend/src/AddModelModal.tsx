@@ -413,10 +413,10 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
       // addModel waits for the device grant on the user DO, then persists. Do not wait() first:
       // a completed grant is memory-only and would be lost if the DO evicted between RPCs.
       const { profile, config } = buildProfileAndConfig()
+      const { apiUrl: _apiUrl, extraHeaders: _extraHeaders, accountId: _accountId, ...safeConfig } = config
       const oauthConfig: AiModelConfig = {
-        ...config,
+        ...safeConfig,
         apiToken: '',
-        extraHeaders: undefined,
       }
       await attempt.addModel(profile, oauthConfig)
       toasts.add({ title: 'Signed in and model added', variant: 'success' })
@@ -616,7 +616,12 @@ export default function AddModelModal({ visible, onCancel, onSuccess, authentica
             <button
               type="button"
               className="text-xs text-kumo-subtle hover:text-kumo-default underline"
-              onClick={() => setUseApiKeyFallback(false)}
+              onClick={() => {
+                setUseApiKeyFallback(false)
+                setApiUrl('')
+                setHeaderRows([])
+                setHeaderErrors({})
+              }}
               disabled={oauthBusy}
             >
               {source ? 'Keep SuperGrok sign-in' : 'Back to SuperGrok sign-in'}

@@ -254,11 +254,14 @@ function redactModelConfig(config: AiModelConfig): RedactedAiModelConfig {
  * could point the model at its own server and receive them.
  */
 function resolveWithheldSecrets(
-    config: RedactedAiModelConfig, source?: AiModelConfig): AiModelConfig {
+    config: RedactedAiModelConfig,
+    source?: AiModelConfig,
+    options?: { allowOAuth?: boolean }): AiModelConfig {
   if ("oauth" in config && (config as AiModelConfig).oauth !== undefined) {
     throw new Error(
         "OAuth tokens cannot be supplied by the client. Sign in with the provider attempt instead.");
   }
+  const allowOAuth = options?.allowOAuth ?? true;
   let resolve = (secret: string | null, stored: string | undefined, what: string) => {
     if (secret !== null) return secret;
     if (!source) {
@@ -278,18 +281,24 @@ function resolveWithheldSecrets(
 
   let {apiToken, hasOAuth: _hasOAuth, extraHeaders, ...rest} = config;
   let resolvedToken = resolve(apiToken, source?.apiToken, "the API token");
-  // Preserve server-held OAuth tokens across edits/clones when endpoint is unchanged and no new
-  // API key replaces them.
-  let sameEndpoint = source !== undefined &&
-      source.provider === config.provider &&
-      (source.apiUrl ?? "") === (config.apiUrl ?? "");
-  let preservedOAuth = source?.oauth && sameEndpoint && resolvedToken === ""
+  // Preserve server-held OAuth tokens across in-place edits when no new API key replaces them.
+  // Never copy OAuth grants onto clones (rotating refresh tokens must keep one owner) and strip
+  // custom endpoint/headers whenever OAuth is preserved.
+  let sameProvider = source !== undefined && source.provider === config.provider;
+  let preservedOAuth = allowOAuth && source?.oauth && sameProvider && resolvedToken === ""
       ? source.oauth
       : undefined;
+  if (preservedOAuth) {
+    let {apiUrl: _apiUrl, accountId: _accountId, ...safeRest} = rest;
+    return {
+      ...safeRest,
+      apiToken: "",
+      oauth: preservedOAuth,
+    };
+  }
   return {
     ...rest,
     apiToken: resolvedToken,
-    ...(preservedOAuth ? {oauth: preservedOAuth} : {}),
     ...(extraHeaders && {extraHeaders: Object.fromEntries(
         Object.entries(extraHeaders).map(([name, value]) =>
             [name, resolve(value, storedHeader(name), `the value of header "${name}"`)]))}),
@@ -416,6 +425,9 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
   // In-memory live polls. Device codes (never tokens) also sit in pendingAiOAuth storage so
   // wait()/addModel() can resume after hibernation. Drop expired rows on load.
   #pendingAiOAuth = new Map<string, PendingAiOAuth>();
+  // Single-flight OAuth token refresh per refresh token so concurrent turns do not race on
+  // rotating refresh grants or clobber concurrent edits/deletes.
+  #oauthRefreshes = new Map<string, Promise<AiModelOAuthCredential>>();
   #notificationSubscribers = new UserSubscriptions<NotificationSubscriber>(this.ctx);
   // The current minute of notification-service calls: when it began, and the calls made in it.
   #notificationCallWindowStart = -Infinity;
@@ -1790,12 +1802,15 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     let source: AiModelConfig | undefined;
     if (copySecretsFrom !== undefined) {
       source = this.#getHandAddedModel(copySecretsFrom, models).config;
+      if (source.oauth && config.apiToken === "") {
+        throw new Error("SuperGrok OAuth models cannot be cloned without signing in again.");
+      }
     }
     // A gateway model, whatever its mode, would shadow the new model and leave it unreachable.
     if (this.storage.aiModels.get(profile.id) || models?.get(profile.id)) {
       throw new Error(`A model with ID "${profile.id}" already exists.`);
     }
-    this.#putModel(profile, resolveWithheldSecrets(config, source), models);
+    this.#putModel(profile, resolveWithheldSecrets(config, source, { allowOAuth: false }), models);
   }
 
   async getModelConfig(id: string): Promise<{profile: AiChatAuthorInfo, config: RedactedAiModelConfig}> {
@@ -1912,18 +1927,21 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     attemptId: string, profile: AiChatAuthorInfo, config: AiModelConfig,
   ): Promise<void> {
     await this.waitAiProviderOAuth(attemptId);
-    const pending = this.#loadPendingAiOAuth(attemptId);
-    if (!pending?.credential) throw new Error("OAuth attempt is gone or was cancelled.");
     if (config.oauth) {
       throw new Error(
         "OAuth tokens cannot be supplied by the client. Sign in with the provider attempt instead.");
     }
+    let models = await getGatewayModels(this.env);
+    models?.refuseUserModel();
+    // Re-check attempt, provider, and duplicate IDs synchronously after the last await so
+    // concurrent completion/cancellation or another addModel call cannot race.
+    const pending = this.#loadPendingAiOAuth(attemptId);
+    if (!pending?.credential) throw new Error("OAuth attempt is gone or was cancelled.");
     if (config.provider !== pending.provider) {
       throw new Error(
         `OAuth provider mismatch: signed in with "${pending.provider}", adding "${config.provider}".`);
     }
-    let models = await getGatewayModels(this.env);
-    if (models?.get(profile.id)) {
+    if (this.storage.aiModels.get(profile.id) || models?.get(profile.id)) {
       throw new Error(`A model with ID "${profile.id}" already exists.`);
     }
     for (let limit of [config.contextWindow, config.outputLimit]) {
@@ -1931,8 +1949,11 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
         throw new Error("Token limits must be positive integers.");
       }
     }
-    let {reasoning: _r, compactionInputBudget: _c, behavesLike: _b, capabilities: _cap,
-        autoRouterPool: _pool, ...own} = config;
+    let {
+      reasoning: _r, compactionInputBudget: _c, behavesLike: _b, capabilities: _cap,
+      autoRouterPool: _pool, apiUrl: _apiUrl, extraHeaders: _extraHeaders, accountId: _accountId,
+      ...own
+    } = config;
     profile.type = "agent";
     this.storage.aiModels.put({
       profile,
@@ -2115,26 +2136,62 @@ export class UserDurableObject extends DurableObject<Cloudflare.Env> {
     }
     let chosenQuick = this.#chosenQuickModel(models);
     if (chosenQuick) {
-      chosenQuick = await this.#withFreshOAuth(chosenQuick);
+      try {
+        chosenQuick = await this.#withFreshOAuth(chosenQuick);
+      } catch (error) {
+        logger.warn("quick-model OAuth refresh failed; falling back to default quick model", {
+          event: "ai.model.quick.oauth_refresh_failed",
+          modelId: chosenQuick.profile.id,
+          error,
+        });
+        chosenQuick = undefined;
+      }
     }
     result.quickModel = chosenQuick?.config ?? fallbackQuick;
     return result;
   }
 
   // Refresh subscription OAuth tokens on the stored model record when near expiry, then return
-  // the (possibly updated) record. No-op for API-key models.
+  // the (possibly updated) record. Single-flight per refresh token; re-reads storage after the
+  // network call so concurrent edits and deletes win instead of being clobbered.
   async #withFreshOAuth(record: UserAiModelRecord): Promise<UserAiModelRecord> {
     const oauth = record.config.oauth;
     if (!oauth) return record;
+    const grantKey = oauth.refresh;
+    let inFlight = this.#oauthRefreshes.get(grantKey);
+    if (!inFlight) {
+      inFlight = refreshAiModelOAuthIfNeeded(
+        record.config.provider,
+        oauth,
+        AbortSignal.timeout(15_000),
+      ).then((refreshed) => {
+        if (refreshed !== oauth) {
+          for (const current of Array.from(this.storage.aiModels.list())) {
+            if (current.config.oauth?.refresh === grantKey) {
+              this.storage.aiModels.put({
+                profile: current.profile,
+                config: { ...current.config, oauth: refreshed, apiToken: "" },
+              });
+            }
+          }
+        }
+        return refreshed;
+      }).finally(() => {
+        if (this.#oauthRefreshes.get(grantKey) === inFlight) {
+          this.#oauthRefreshes.delete(grantKey);
+        }
+      });
+      this.#oauthRefreshes.set(grantKey, inFlight);
+    }
     try {
-      const refreshed = await refreshAiModelOAuthIfNeeded(record.config.provider, oauth);
+      const refreshed = await inFlight;
       if (refreshed === oauth) return record;
-      const updated: UserAiModelRecord = {
+      const latest = this.storage.aiModels.get(record.profile.id);
+      if (latest) return latest;
+      return {
         profile: record.profile,
         config: { ...record.config, oauth: refreshed, apiToken: "" },
       };
-      this.storage.aiModels.put(updated);
-      return updated;
     } catch (error) {
       // Surface a clear re-auth message rather than a cryptic provider 401 mid-turn.
       throw new Error(

@@ -1204,19 +1204,22 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
       });
     case "xai": {
       // SuperGrok OAuth and xAI API keys both authenticate as a bearer token against api.x.ai.
-      // grok-4.3+ use the Responses API; older catalog entries use Completions.
+      // Default uncataloged models (such as grok-build-0.1 or newer Grok IDs) to Responses API.
       if (!apiKey) {
         throw new Error(
             "This xAI model has no credentials. Sign in with SuperGrok or add an xAI API key.");
       }
-      const api = catalog?.api === "openai-responses" ? "openai-responses" : "openai-completions";
+      const api = catalog?.api ?? "openai-responses";
+      // Never send subscription OAuth bearer tokens to a custom endpoint or with extra headers.
+      const baseUrl = config.oauth ? "https://api.x.ai/v1" : (config.apiUrl ?? "https://api.x.ai/v1");
+      const headers = config.oauth ? undefined : config.extraHeaders;
       return makeHandle({
         model: {
           id: config.model,
           name: catalog?.name ?? config.model,
           api,
           provider: "xai",
-          baseUrl: config.apiUrl ?? "https://api.x.ai/v1",
+          baseUrl,
           reasoning: catalog?.reasoning ?? true,
           input: catalog?.input ?? ["text", "image"],
           cost: catalog?.cost ?? ZERO_COST,
@@ -1225,7 +1228,7 @@ function getModelDirect(config: AiModelConfig, sessionAffinity?: string): ModelH
           compat: catalog?.compat,
         },
         apiKey,
-        headers: config.extraHeaders,
+        headers,
         sessionAffinity,
         reasoning,
       });
