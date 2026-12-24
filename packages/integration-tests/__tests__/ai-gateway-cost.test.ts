@@ -5,6 +5,7 @@ import {
 import { ADMIN_USERNAME, startHarness, type Harness } from "../src/harness.js";
 import { SCRIPTED_MODEL_ID, scriptedChatCompletions } from "../src/mock-model.js";
 import { NetworkInterceptor } from "../src/network-interceptor.js";
+import { REASONING_EFFORTS } from "../src/reasoning-efforts.js";
 import {
   connect, logIn, nextUsernames, signUp, waitFor, waitForIdleChat,
 } from "../src/rpc-client.js";
@@ -159,6 +160,7 @@ it("an admin's modes, added models and say over users' own decide which models r
       enabledProviders: ["cloudflare"],
       builtInModelIds: [...ids(before.models), ADDED.id],
       userModelsEnabled: true,
+      reasoningEfforts: REASONING_EFFORTS,
     });
     const withMode = (id: string, mode: GatewayModelMode) => (candidate: typeof scripted) =>
         candidate.id === id ? { ...candidate, mode } : candidate;
@@ -425,6 +427,7 @@ it("an admin turns on a provider beside the environment's, and tests what one an
       enabledProviders: ["cloudflare", "anthropic"],
       builtInModelIds: ids(on.models),
       userModelsEnabled: true,
+      reasoningEfforts: REASONING_EFFORTS,
     });
     expect(ids(await api.listModels())).toEqual(languageIds(on.models));
     await api.addModel(mine, mineConfig);
