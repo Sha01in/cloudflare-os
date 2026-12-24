@@ -311,8 +311,9 @@ describe('OAuthButtons', () => {
     expect(onSuccess).toHaveBeenCalledOnce()
   })
 
-  it('opens nothing if it was unmounted while the sign-in was starting', async () => {
-    const open = vi.spyOn(window, 'open').mockReturnValue(fakePopup() as unknown as Window)
+  it('closes the blank popup if unmounted while sign-in is starting', async () => {
+    const popup = fakePopup()
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
     const start = deferred<{ url: string; nonce: string; attempt: RpcStub<LoginAttempt> }>()
     const dispose = vi.fn<() => void>()
     const stub = {
@@ -330,7 +331,8 @@ describe('OAuthButtons', () => {
     })
     await settle()
 
-    expect(open).not.toHaveBeenCalled()
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(popup.location.replace).not.toHaveBeenCalled()
     expect(dispose).toHaveBeenCalledOnce()
   })
 
@@ -364,7 +366,10 @@ describe('OAuthButtons', () => {
     // clicks again. The new attempt waits for that call; when it releases the token, the first
     // attempt completes the login and no second one is started.
     const popup = fakePopup()
-    const open = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
+    const second = fakePopup()
+    vi.spyOn(window, 'open')
+      .mockReturnValueOnce(popup as unknown as Window)
+      .mockReturnValueOnce(second as unknown as Window)
     const slow = deferred<string | null>()
     const dispose = vi.fn<() => void>()
     const startGatekeeperLogin = vi.fn<() => Promise<{ url: string; nonce: string; attempt: RpcStub<LoginAttempt> }>>(
@@ -397,7 +402,8 @@ describe('OAuthButtons', () => {
 
     expect(localStorage.getItem('authToken')).toBe(TOKEN)
     expect(onSuccess).toHaveBeenCalledOnce()
-    expect(open).toHaveBeenCalledOnce()
+    expect(second.close).toHaveBeenCalledOnce()
+    expect(second.location.replace).not.toHaveBeenCalled()
     expect(dispose).toHaveBeenCalledOnce()
     expect(startGatekeeperLogin).toHaveBeenCalledOnce()
     await tick()

@@ -194,12 +194,12 @@ changing an install setting alone cannot register a different application's retu
 
 The popup has no session, so the shape differs in who redeems what.
 
-1. The login tab calls `PublicApi.startGatekeeperLogin(vendorId)`, which mints the nonce, names a
+1. `OAuthButtons` opens a blank popup and clears its opener during the click, before Safari
+   can lose user activation. The tab then calls `PublicApi.startGatekeeperLogin(vendorId)`, which mints the nonce, names a
    `PendingLogin` DO by its hash, calls `begin()` on it, hands the gatekeeper a
    `LoginConnectCallbackImpl`, and returns `{ url, nonce, attempt }`.
-2. `OAuthButtons` opens the same disowned popup (`openDisownedPopup(url,
-   uniquePopupName('gatekeeper-login'), { kind: 'login', nonce }, completeNative)`) and polls `attempt.receive()`
-   every second (`RECEIVE_POLL_MS`).
+2. `openDisownedPopup` writes the nonce to the reserved popup and navigates it to the provider.
+   The login tab polls `attempt.receive()` every second (`RECEIVE_POLL_MS`).
 3. The gatekeeper calls `complete(user)`. `LoginConnectCallbackImpl` reads the verified email, mints
    a session, and parks the `"<email>:<secret>"` token in the `PendingLogin` DO under the hash of a
    fresh ticket (`deliver(token, ticketHash)`); `complete()` returns `{ targetOrigin, ticket }` and
@@ -222,11 +222,11 @@ sequenceDiagram
     participant PL as PendingLogin DO
     participant Popup as Popup
     participant GK as Gatekeeper
+    Tab->>Popup: window.open('', fresh name)
+    Tab->>Popup: opener = null
     Tab->>WS: startGatekeeperLogin(vendorId)
     WS->>PL: idFromName(hash(nonce)).begin()
     WS-->>Tab: { url, nonce, attempt }
-    Tab->>Popup: window.open('', fresh name)
-    Tab->>Popup: opener = null
     Tab->>Popup: sessionStorage[gadgets.handoff] = { kind: login, nonce }
     Tab->>Popup: location.replace(url)
     loop every second
@@ -304,7 +304,7 @@ which Workshops may bind to it at all.
 
 | What the user sees | Where the string lives |
 | --- | --- |
-| "Pop-up blocked. Please allow pop-ups and try again." | `openDisownedPopup` in `connectHandoff.ts`. Sign-in shows it in `OAuthButtons`' error banner; connect call sites log it and toast their own generic title: "Failed to start connection flow" / "Failed to start reconnect flow" (`GatekeeperModal.tsx`, `BlueprintLandingPage.tsx`), "Failed to start connection flow" / "Failed to start re-authentication flow" (`ResourcePicker.tsx`, `ObserverConfigModal.tsx`), "Failed to start connection" (`OnboardingWizard.tsx`, `routes/gatekeepers.tsx`), "Failed to start Cloudflare connection" (`OutOfCreditsModal.tsx`, `UsageSettings.tsx`). |
+| "Pop-up blocked. Please allow pop-ups and try again." | `reserveDisownedPopup` in `connectHandoff.ts`. Sign-in shows it in `OAuthButtons`' error banner; connect call sites log it and toast their own generic title: "Failed to start connection flow" / "Failed to start reconnect flow" (`GatekeeperModal.tsx`, `BlueprintLandingPage.tsx`), "Failed to start connection flow" / "Failed to start re-authentication flow" (`ResourcePicker.tsx`, `ObserverConfigModal.tsx`), "Failed to start connection" (`OnboardingWizard.tsx`, `routes/gatekeepers.tsx`), "Failed to start Cloudflare connection" (`OutOfCreditsModal.tsx`, `UsageSettings.tsx`). |
 | "This browser blocks storage in pop-ups, so the flow cannot complete. Allow site data for this site and try again." | `openDisownedPopup` in `connectHandoff.ts`, when the nonce cannot be written into the popup's `sessionStorage`; the popup is closed again and nothing is started, since the flow could never complete. Surfaced like the pop-up-blocked error above. |
 | "This link isn't valid" | `INVALID` in `ConnectHandoffPage.tsx`: the fragment holds no ticket, or the popup's storage holds no nonce record (the page was opened some other way, storage is unreadable there, or the Workshop tab predates the deploy that introduced the nonce and wrote none). Shown without a server call; the copy tells the user to reload the Workshop. |
 | "You're signed out" | `SIGNED_OUT` in `ConnectHandoffPage.tsx`: a connect popup whose `useAuth` found no `authToken` in `localStorage`. In a Cloudflare Access deployment `useAuth` always holds a pipelined stub, so a lapsed Access identity is rejected server-side and shows as "Could not complete the connection" with the auth error instead. |

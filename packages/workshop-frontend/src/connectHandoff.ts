@@ -56,6 +56,14 @@ export const HANDOFF_KEY = 'gadgets.handoff'
  */
 export type PopupHandoff = { kind: 'connect' | 'login'; nonce: string }
 
+/** Reserve a fresh window during the user gesture, even if the handoff URL isn't ready yet. */
+export function reserveDisownedPopup(name: string): Window {
+  const popup = window.open('', name, 'popup,width=520,height=680')
+  if (!popup) throw new Error('Pop-up blocked. Please allow pop-ups and try again.')
+  popup.opener = null
+  return popup
+}
+
 /**
  * Opens `url` as a popup that holds `handoff` and nothing else of this tab. The popup is opened
  * empty (a same-origin about:blank, so its sessionStorage is ours to write), disowned, given the
@@ -70,7 +78,7 @@ export type PopupHandoff = { kind: 'connect' | 'login'; nonce: string }
  * (a fresh tab, a pasted URL, a link an attacker sends) holds none and redeems nothing.
  *
  * Disowning is done by hand rather than with the `noopener` feature, which makes `window.open()`
- * return null even on success, indistinguishable from a pop-up block. `name` must be fresh per
+ * return null even on success, indistinguishable from a pop-up block. The name must be fresh per
  * flow: `window.open('', existingName)` returns an existing window without navigating it, and one
  * parked on a provider page is cross-origin, so the storage write would throw.
  *
@@ -79,13 +87,13 @@ export type PopupHandoff = { kind: 'connect' | 'login'; nonce: string }
  * A capable native shell instead uses the system browser and `completeNative`; its nonce stays
  * in the caller's closure, and `completion` settles after the ticket is redeemed back in-app.
  */
-export function openDisownedPopup(url: string, name: string, handoff: PopupHandoff,
+export function openDisownedPopup(url: string, target: string | Window, handoff: PopupHandoff,
   completeNative: (ticket: string, signal: AbortSignal) => Promise<void>): AuthPopup {
-  const native = openNativeAuthPopup(url, completeNative)
-  if (native) return native
-  const popup = window.open('', name, 'popup,width=520,height=680')
-  if (!popup) throw new Error('Pop-up blocked. Please allow pop-ups and try again.')
-  popup.opener = null
+  if (typeof target === 'string') {
+    const native = openNativeAuthPopup(url, completeNative)
+    if (native) return native
+  }
+  const popup = typeof target === 'string' ? reserveDisownedPopup(target) : target
   try {
     // about:blank inherits a copy of the opener's storage before we disown it. A stale native
     // relay record must never divert this desktop popup away from its own nonce redemption.
