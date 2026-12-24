@@ -4,6 +4,7 @@ import { loadAllChatHistory } from "../src/agent-session.js";
 import { type Harness, startHarness } from "../src/harness.js";
 import { scriptedChatCompletions } from "../src/mock-model.js";
 import { type Handler, NetworkInterceptor } from "../src/network-interceptor.js";
+import { REASONING_EFFORTS } from "../src/reasoning-efforts.js";
 import { connect, nextUsernames, signUp, waitForIdleChat } from "../src/rpc-client.js";
 
 const MODEL_ORIGIN = "https://model-secrets.test";
@@ -45,7 +46,7 @@ it("editing a model keeps its secrets usable without returning them", async () =
   using publicApi = connect(harness.url);
   using api = await signUp(publicApi, name);
   // Gateway routing ignores a model's own credentials.
-  expect(await api.getAiConfig()).toEqual({ enabled: false });
+  expect(await api.getAiConfig()).toEqual({ enabled: false, reasoningEfforts: REASONING_EFFORTS });
 
   const PROFILE = { type: "agent" as const, id: "secret-model", name: "Secret model" };
   const config: AiModelConfig = {
